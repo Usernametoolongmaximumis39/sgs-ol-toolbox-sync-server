@@ -10,7 +10,10 @@ const validGenerals = (value, limit) => Array.isArray(value) && value.length > 0
   && value.every(id => Number.isSafeInteger(id) && id > 0);
 
 export function projectSyncMatch(row) {
-  const mode = eligibleMode(row?.rawMode, row?.rawGroup);
+  // Older servers and backups can still contain these records. Keep the wire
+  // validator compatible and apply the statistics scope when exchanging them.
+  const legacyRider = Number(row?.rawMode) === 160 && [3, 4].includes(Number(row.rawGroup));
+  const mode = legacyRider ? 44 : eligibleMode(row?.rawMode, row?.rawGroup);
   if (!mode || row.mode !== mode || typeof row.gameId !== 'string' || !/^[1-9]\d{0,19}$/.test(row.gameId)
     || BigInt(row.gameId) > 0xffffffffffffffffn || ![0, 1, 255].includes(row.result)
     || !validGenerals(row.general, 8)
@@ -38,11 +41,11 @@ export async function exchangeSyncMatches(exchange, account, records, matches, s
   const frames = new Map(records.map(row => [row.id, row]));
   const verified = new Map();
   for (const row of matches) {
-    if (row.source !== 'official-history' || row.modeEvidence !== 'official-history' || row.syncUnverified) continue;
+    if (row.source !== 'official-history' || row.modeEvidence !== 'official-history' || row.syncUnverified || !retainedScope(row)) continue;
     const match = projectSyncMatch(row);
     if (!match) continue;
     const local = frames.get(row.id);
-    if (local?.source === 'toolbox' && local.mode === row.mode && retainedScope(local)
+    if (['toolbox', 'official-replay'].includes(local?.source) && local.mode === row.mode && retainedScope(local)
       && (local.selected === null || Array.isArray(local.selected) && sameGenerals(local.selected, match.general))) {
       const frame = projectSyncFrame(local, match.general);
       if (frame) match.frame = frame;
@@ -55,7 +58,7 @@ export async function exchangeSyncMatches(exchange, account, records, matches, s
     .map(id => [id, names[id].trim().slice(0, 60)]));
   const received = await exchange(account, exported, signal, Object.keys(labels).length ? labels : undefined);
   if (!Array.isArray(received) || received.length > MATCH_SYNC_LIMIT) throw new Error('同步回复格式无效');
-  const rows = received.map(projectSyncMatch);
+  const rows = received.filter(retainedScope).map(projectSyncMatch);
   if (rows.some(row => !row) || new Set(rows.map(row => row.gameId)).size !== rows.length)
     throw new Error('同步回复包含无效战绩');
   return rows;

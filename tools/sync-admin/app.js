@@ -32,6 +32,10 @@ const messages = {
   public_domain_required: '启用外网访问时需要有效的公网域名和对应证书',
   confirmation_required: '请输入「转为公共」确认',
   public_mode_required: '公共服务器使用加密存储',
+  public_invite_disabled: '请先开启一次性邀请码',
+  public_invite_already_used: '此邀请码已使用，无法查看完整邀请码或删除',
+  public_invite_legacy: '旧邀请码只保存了校验信息，请从已发出的消息中查看原码',
+  invalid_public_invite: '请输入完整的一次性邀请码',
   server_update_unavailable: '当前安装方式未启用服务端自更新',
   server_update_busy: '正在处理上一项更新请求',
   server_update_version_changed: '可用版本已变化，请重新检查',
@@ -48,6 +52,7 @@ const short = id => id.slice(0, 8).toUpperCase();
 const hasPrivateManagement = state => Number.isSafeInteger(state.installationCount) && state.installationCount >= 0
   && typeof state.primaryReady === 'boolean';
 let loggedIn = false, requestRunning = false, listSnapshot = '', primaryId, namingDevice;
+let inviteRequest = 0, invitePages = [null], inviteNext = null, inviteFilter = 'all', inviteQuery = '', inviteSnapshot = '', shownInvite;
 
 function notice(text, error = false) {
   $('notice').textContent = text;
@@ -59,10 +64,29 @@ function showLogin() {
   $('login').hidden = false;
   $('dashboard').hidden = $('preview').hidden = true;
   for (const id of ['invite-code', 'update-code', 'private-credential']) $(id).value = '';
+  clearPublicInvite();
+  $('public-invite-manager').open = false;
+  $('public-invite-search').reset();
+  inviteRequest++;
+  invitePages = [null];
+  inviteQuery = inviteSnapshot = '';
+  setInviteFilter('all');
+  $('public-invite-list').replaceChildren();
   $('issued').hidden = $('updated').hidden = $('credential-issued').hidden = true;
   $('change-password').reset();
   $('password-message').hidden = true;
   closeDeviceName();
+}
+function clearPublicInvite() {
+  shownInvite = undefined;
+  $('public-invite-code').value = '';
+  $('public-invite-issued').hidden = true;
+}
+function displayInvite({ id, code }) {
+  shownInvite = id;
+  $('public-invite-label').textContent = `一次性邀请码 #${id}`;
+  $('public-invite-code').value = code;
+  $('public-invite-issued').hidden = false;
 }
 async function api(path, body) {
   const response = await fetch('./' + path, body === undefined ? { cache: 'no-store' } : {
@@ -153,6 +177,75 @@ function entry(text, ...actions) {
   }
   return element;
 }
+function setInviteFilter(filter) {
+  inviteFilter = filter;
+  for (const button of $('public-invite-filters').querySelectorAll('[data-filter]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.filter === filter));
+  }
+}
+function inviteMessage(text, error = false) {
+  const message = $('public-invite-message');
+  if (message.textContent !== text) message.textContent = text;
+  message.dataset.error = String(error);
+  message.hidden = !text;
+}
+function renderInvite(row) {
+  const details = document.createElement('div');
+  const label = paragraph('邀请码 #' + row.id);
+  label.className = 'invite-identity';
+  const badge = document.createElement('span');
+  badge.textContent = row.unused ? '未使用' : '已使用';
+  label.append(badge);
+  details.append(label, paragraph(row.issuedAt ? '生成于 ' + displayTime(row.issuedAt) : '早期生成 · 时间未记录'));
+  if (!row.unused) {
+    const identity = paragraph(row.userCode ? [row.name || '昵称未登记', row.userCode].join(' · ') : '绑定账号未记录');
+    identity.className = 'invite-account';
+    details.append(identity);
+    if (row.usedAt) details.append(paragraph('使用于 ' + displayTime(row.usedAt)));
+    return entry(details);
+  }
+  const actions = [];
+  if (row.canShow) actions.push(button('查看邀请码', async () => {
+    displayInvite(await api('public/invite/show', { id: row.id }));
+    $('public-invite-code').focus();
+    $('public-invite-code').select();
+  }));
+  actions.push(button('删除', async () => {
+    if (!window.confirm(`删除邀请码 #${row.id}？它将立即失效。`)) return;
+    try { await api('public/invite/delete', { id: row.id }); }
+    finally { await refreshPublicInvites(); }
+    if (shownInvite === row.id) clearPublicInvite();
+    notice('已删除邀请码 #' + row.id);
+  }, 'danger'));
+  return entry(details, ...actions);
+}
+async function refreshPublicInvites() {
+  if (!loggedIn || $('public-mode').hidden || !$('public-invite-manager').open) return;
+  const request = ++inviteRequest;
+  const current = () => loggedIn && request === inviteRequest && $('public-invite-manager').open;
+  try {
+    const { items, next } = await api('public/invite/list', { before: invitePages.at(-1), filter: inviteFilter, code: inviteQuery });
+    if (!current()) return;
+    if (!items.length && invitePages.length > 1) {
+      invitePages.pop();
+      return refreshPublicInvites();
+    }
+    inviteNext = next;
+    const previous = invitePages.length > 1;
+    $('public-invite-pages').hidden = !previous && !next;
+    $('public-invite-earlier').disabled = !previous;
+    $('public-invite-later').disabled = !next;
+    if (items.some(row => row.id === shownInvite && !row.unused)) clearPublicInvite();
+    const snapshot = JSON.stringify(items);
+    if (snapshot !== inviteSnapshot) {
+      inviteSnapshot = snapshot;
+      $('public-invite-list').replaceChildren(...items.map(renderInvite));
+    }
+    inviteMessage(items.length ? '' : inviteQuery ? '未找到此邀请码' : '暂无符合条件的邀请码');
+  } catch (error) {
+    if (current()) inviteMessage(error.message, true);
+  }
+}
 function revoke(type, id, label, confirmText = '撤销后将无法继续使用这项授权。确认撤销？') {
   return button(label, async () => {
     if (!window.confirm(confirmText)) return;
@@ -237,7 +330,8 @@ function renderPublicAccounts(vaults) {
       : bindings[0].revoked ? '已解除的绑定' : '账号资料待补登'));
     for (const vault of bindings) {
       const size = Math.ceil(vault.bytes / 1024) + ' KB 密文';
-      group.append(entry([short(vault.id), vault.revoked ? '已解除' : size].join(' · '),
+      const lastSync = Number.isSafeInteger(vault.lastSyncAt) ? '最近同步 ' + new Date(vault.lastSyncAt).toLocaleString() : '';
+      group.append(entry([short(vault.id), vault.revoked ? '已解除' : size, lastSync].filter(Boolean).join(' · '),
         ...(vault.revoked ? [] : [revokeVault(vault, multiple)])));
     }
     $('accounts').append(group);
@@ -389,6 +483,7 @@ function render(state, resetSettings = false) {
   $('server-mode').textContent = shared ? '公共' : '私有';
   $('network-scope').textContent = state.httpsRequired ? '强制 HTTPS' : state.privateNetwork ? '可配置网络访问' : '仅本机';
   $('public-url').value = state.publicUrl || '';
+  $('copy-public-url').disabled = !state.publicUrl;
   toggle('public-preview', state.publicPreview);
   canConvert = state.httpsReady && !state.recoveryPending && state.migration.every(row => row.ready);
   $('enable-public-button').disabled = !canConvert;
@@ -435,6 +530,13 @@ function render(state, resetSettings = false) {
     $('candidate').textContent = `新端口 ${candidate.port} · ${status}`;
   }
   const publicAccounts = state.publicAccounts;
+  const invitations = state.publicInvitations === true;
+  toggle('public-invitations', invitations);
+  $('public-invite-settings').hidden = !invitations;
+  $('public-url-label').textContent = invitations ? '已登记账号的绑定地址' : '工具箱绑定地址';
+  $('public-invite-status').textContent = publicAccounts && publicAccounts.active >= publicAccounts.limit
+    ? '账号名额已满。仍可生成邀请码，释放名额后即可使用。'
+    : '将生成的邀请码发给首次绑定的账号，每个邀请码可成功使用一次。';
   $('public-account-settings').hidden = !shared || !publicAccounts;
   const publicLimit = $('public-account-limit');
   if (publicAccounts) {
@@ -453,7 +555,7 @@ function render(state, resetSettings = false) {
 async function refresh(resetSettings = false) {
   if (requestRunning || httpEntryClosed) return;
   requestRunning = true;
-  try { render(await api('status'), resetSettings); }
+  try { render(await api('status'), resetSettings); await refreshPublicInvites(); }
   catch (error) { if (loggedIn) notice(error.message, true); }
   finally { requestRunning = false; }
 }
@@ -547,6 +649,49 @@ async function perform(action) {
   try { await action(); }
   catch (error) { notice(error.message, true); }
 }
+$('public-invitations').addEventListener('click', event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  void perform(async () => {
+    render(await api('public/invitations', { enabled: !enabled('public-invitations') }));
+    notice(enabled('public-invitations') ? '已开启一次性邀请码' : '已停用一次性邀请码');
+  }).finally(() => { button.disabled = false; });
+});
+$('generate-public-invite').addEventListener('click', event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  void perform(async () => {
+    const issued = await api('public/invite', {});
+    if (!loggedIn || !enabled('public-invitations')) return;
+    displayInvite(issued);
+    notice('一次性邀请码已生成');
+    await refreshPublicInvites();
+  }).finally(() => { button.disabled = false; });
+});
+$('public-invite-manager').addEventListener('toggle', () => void refreshPublicInvites());
+setSubmit($('public-invite-search'), async () => {
+  inviteQuery = $('public-invite-query').value.trim();
+  invitePages = [null];
+  setInviteFilter('all');
+  await refreshPublicInvites();
+});
+for (const button of $('public-invite-filters').querySelectorAll('[data-filter]')) {
+  button.addEventListener('click', () => {
+    setInviteFilter(button.dataset.filter);
+    invitePages = [null];
+    void refreshPublicInvites();
+  });
+}
+$('public-invite-earlier').addEventListener('click', () => {
+  if (invitePages.length <= 1) return;
+  invitePages.pop();
+  void refreshPublicInvites();
+});
+$('public-invite-later').addEventListener('click', () => {
+  if (!inviteNext || invitePages.at(-1) === inviteNext) return;
+  invitePages.push(inviteNext);
+  void refreshPublicInvites();
+});
 $('public-preview').addEventListener('click', () => void perform(async () => {
   render(await api('public/preview', { enabled: !enabled('public-preview') }));
   notice('已保存预览权限');
@@ -592,6 +737,7 @@ setSubmit($('name-device'), async () => {
   notice('设备名称已保存');
 });
 $('copy-public-url').addEventListener('click', () => void copy('public-url'));
+$('copy-public-invite').addEventListener('click', () => void copy('public-invite-code'));
 $('cancel-migration').addEventListener('click', async () => {
   try { render(await api('cancel', {}), true); notice('已取消切换'); }
   catch (error) { notice(error.message, true); }

@@ -1,5 +1,6 @@
 import { nativeSeat, nativeSeatId } from '../../core/seat.js';
 import { read, field } from '../../shared/info-runtime.js';
+import { nativeModeId } from './model.js';
 
 // Native UpdateSeatFixedViewID walks seat indices from firstSeat, wrapping at
 // SEAT_ID_MAX. Only the complete standard four-seat opening roster is accepted.
@@ -21,15 +22,17 @@ export function nativeSide(ctx, selfSeat) {
 }
 
 // Exact native Model/Section pairs from sys_ss_gamelabel_config.
+const officialRooms = new Map([['132/3', 26], ['148/3', 35], ['149/3', 35], ['160/2', 44]]);
 export function eligibleMode(rawMode, rawGroup) {
-  const key = `${rawMode}/${rawGroup}`;
-  return new Map([['132/3', 26], ['148/3', 35], ['149/3', 35], ['160/2', 44], ['160/3', 44], ['160/4', 44]]).get(key) || 0;
+  return officialRooms.get(`${rawMode}/${rawGroup}`) || 0;
 }
 export function retainedScope(row) {
-  // Earlier local rows have only normalized mode labels. Preserve them without
-  // inventing native evidence; if native evidence exists it must pass too.
-  if (row.rawMode == null || row.rawGroup == null) return true;
-  return eligibleMode(row.rawMode, row.rawGroup) === row.mode;
+  // Earlier data may lack a mode or section. Use the evidence that exists.
+  const model = Number(row?.rawMode), section = Number(row?.rawGroup);
+  if (!Number.isSafeInteger(model) || model <= 0) return true;
+  const mode = nativeModeId(model);
+  if (!mode || (row.mode != null && row.mode !== mode)) return false;
+  return !Number.isSafeInteger(section) || section <= 0 || eligibleMode(model, section) === mode;
 }
 export function projectSettlement(packet, selfSeat) {
   const players = field(packet, 'Players');

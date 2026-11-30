@@ -113,8 +113,9 @@ export async function openPairing(code, prefix, findRecipientKeys) {
   return { ...parseEndpoint(new Uint8Array(plaintext), prefix === PAIR_INVITE), requestId };
 }
 
-export function syncProofBytes({ nonce, origin, next, revision, challenge, stargazing }) {
+export function syncProofBytes({ nonce, origin, next, revision, challenge, stargazing, privateOnly }) {
   const fields = [nonce, origin, next, revision, challenge];
   if (typeof stargazing === 'boolean') fields.push(stargazing);
+  if (privateOnly === true) fields.push('private-only');
   return utf8.encode(JSON.stringify(fields));
 }

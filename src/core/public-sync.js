@@ -1,6 +1,7 @@
 import { fromBase64url } from '../shared/base64url.js';
 import { createVaultCipher, invalidPublicCode, packPublicCode, passFormat, publicOrigin, publicViewCode,
   readPublicRecords, readPublicView, tokenFormat, unpackPublicCode } from '../shared/public-sync-view.js';
+import { PUBLIC_INVITE_PATH } from '../shared/public-sync-invite.js';
 import { EMPTY_LEDGER, ledgerDownload, mergeLedgerUpload } from './sync-ledger-records.js';
 import { vaultRecords, vaultSnapshot } from './sync-vault-records.js';
 import { MATCH_SYNC_LIMIT, sameSyncMatch } from '../shared/match-sync-records.js';
@@ -35,7 +36,7 @@ export function readPublicRecovery(value) {
 }
 export function createPublicTransport(crypto, post) {
   const states = new WeakMap();
-  const authorize = ({ vault, credential }) => ({ vault, credential });
+  const authorize = ({ vault, credential, seed }) => ({ vault, credential, seed });
   async function stateFor(entry) {
     if (!states.has(entry)) states.set(entry, createVaultCipher(crypto, entry).then(cipher => ({
       cipher, revision: -1, snapshot: { ledger: EMPTY_LEDGER, matches: [] }, pending: Promise.resolve(),
@@ -74,7 +75,7 @@ export function createPublicTransport(crypto, post) {
         let next = before, result;
         if (path === PREFERENCES_SYNC_PATH) {
           const known = before.preferences ?? {};
-          if (data.values) next = { ...before, preferences: mergePreferenceUpload(known, cleanPreferences(data.values), data) };
+          if (data.values) next = { ...before, preferences: mergePreferenceUpload(known, cleanPreferences(data.values), { ...data, unionCollections: true }) };
           result = { values: Object.fromEntries(data.groups.filter(group => known[group] !== undefined).map(group => [group, known[group]])) };
         } else if (path === LEDGER_SYNC_PATH) {
           const { entry: ledger, conflicts } = mergeLedgerUpload(before.ledger, data, Date.now(), () => ledgerVersion(crypto));
@@ -108,9 +109,14 @@ export function createPublicTransport(crypto, post) {
   }
   return {
     exchange,
-    async register(entry, profile) {
+    async register(entry, profile, invitation, replaceStale) {
       const { cipher } = await stateFor(entry);
-      return post(entry.origin, '/v2/vault/register', { ...authorize(entry), verifier: cipher.verifier, profile });
+      return post(entry.origin, invitation ? PUBLIC_INVITE_PATH : '/v2/vault/register',
+        { ...authorize(entry), verifier: cipher.verifier, profile, ...(invitation && { invitation }), ...(replaceStale && { replaceStale }) });
+    },
+    async join(entry, profile) {
+      const { cipher } = await stateFor(entry);
+      return post(entry.origin, '/v2/vault/join', { vault: entry.vault, verifier: cipher.verifier, credential: entry.credential, profile });
     },
     async stage(entry, device, profile) {
       const { cipher } = await stateFor(entry);

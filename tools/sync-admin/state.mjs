@@ -15,7 +15,11 @@ export const equal = (left, right) => typeof left === 'string' && typeof right =
   && left.length === right.length && timingSafeEqual(Buffer.from(left), Buffer.from(right));
 
 export class SyncError extends Error {
-  constructor(status, code) { super(code); this.status = status; }
+  constructor(status, code, details) {
+    super(code);
+    this.status = status;
+    if (details !== undefined) this.details = details;
+  }
 }
 export function requireValue(condition, code = 'invalid_request', status = 400) {
   if (!condition) throw new SyncError(status, code);
@@ -151,12 +155,12 @@ export function openState(path, port, now) {
     return id;
   }
 
-  function issue({ request, requestId, group, uses, hours, inviteToken, legacyKey = null, privatePair = false }) {
+  function issue({ request, requestId, group, uses, hours, inviteToken, legacyKey = null, privatePair = false, parallel = false }) {
     const digest = hash(inviteToken);
     const pin = String(randomInt(10000)).padStart(4, '0');
     return transaction(() => {
       if (privatePair) {
-        db.exec("UPDATE invitations SET revoked = 1 WHERE redeemed_by IS NULL AND private_pair = '1'");
+        if (!parallel) db.exec("UPDATE invitations SET revoked = 1 WHERE redeemed_by IS NULL AND private_pair = '1'");
         group = randomBytes(16).toString('hex');
         const expires = now() + 10 * 60000;
         db.prepare('INSERT INTO invite_groups (id, expires, remaining) VALUES (?, ?, 1)').run(group, expires);
@@ -193,7 +197,7 @@ export function openState(path, port, now) {
     return entry?.id ?? createAccount(gameKey, recovery, existingKey, owner.digest);
   }
 
-  function bind({ device, requestId, gameKey, invite, pin, recovery, installation, userCode }, existingKey) {
+  function bind({ device, requestId, gameKey, invite, pin, recovery, installation, userCode }, existingKey, { automatic = false, parallel = false } = {}) {
     requireValue(isToken(device) && isRequestId(requestId) && isDigest(gameKey) && isToken(recovery), 'invalid_binding');
     const deviceId = hash(device);
     const result = transaction(() => {
@@ -224,7 +228,7 @@ export function openState(path, port, now) {
       const digestInstallation = privatePair ? hash(installation) : null;
       const owner = privatePair ? currentOwner ?? { digest: digestInstallation } : null;
       if (!privatePair) requireValue(activeCount() < get('accountLimit'), 'account_limit', 409);
-      const account = privatePair ? privateAccount(owner, gameKey, recovery, existingKey, true) : createAccount(gameKey, recovery, row.legacy_key);
+      const account = privatePair ? privateAccount(owner, gameKey, recovery, existingKey, !automatic) : createAccount(gameKey, recovery, row.legacy_key);
       if (privatePair) addInstallation(digestInstallation, owner.digest, requestId, row.request);
       noteUserCode(account, userCode, gameKey);
       addDevice(deviceId, account, requestId, row.request, digestInstallation);
@@ -232,7 +236,7 @@ export function openState(path, port, now) {
       db.prepare('UPDATE invitations SET redeemed_by = ? WHERE digest = ?').run(deviceId, digest);
       if (privatePair) {
         if (!currentOwner?.main || accountById(currentOwner.main)?.revoked) set('privateOwner', { digest: owner.digest, main: account });
-        if (!currentOwner) db.prepare('UPDATE invitations SET revoked = 1 WHERE redeemed_by IS NULL').run();
+        if (!currentOwner && !parallel) db.prepare('UPDATE invitations SET revoked = 1 WHERE redeemed_by IS NULL').run();
       }
       return { account, ...(privatePair && { privatePair: true }) };
     });

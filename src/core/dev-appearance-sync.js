@@ -1,6 +1,7 @@
 import { compareVersions } from '../market/updates.js';
 import { LEDGER_SYNC_PATH, MATCH_SYNC_PATH } from '../shared/sync-paths.js';
 import { confirmedLedgerEvents, EMPTY_LEDGER, ledgerDownload, visibleBalances } from './sync-ledger-records.js';
+import { downloadAppearanceReplay } from './appearance-replay-download.js';
 
 export const syncAccountSeed = account => `sgstoolbox-appearances-test:${account}`;
 
@@ -53,7 +54,9 @@ export function createDevAppearanceSync(win, managed, backup) {
     }
     return (await backup.history(account))?.matches ?? [];
   };
-  return Object.assign(sync, { localBackup: true, available: backup.canUpload, cacheKey: managed.cacheKey });
+  return Object.assign(sync, { localBackup: true, available: backup.canUpload,
+    backfillReady: backup.caughtUp, cacheKey: managed.cacheKey,
+    readReplay: (connection, gameId, signal, current) => downloadAppearanceReplay(win, connection, gameId, signal, current) });
 }
 
 export function createDevLedgerSync(win, managed, backup) {

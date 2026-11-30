@@ -1,11 +1,12 @@
 import http from 'node:http';
 import https from 'node:https';
 import { createSecureContext } from 'node:tls';
-import { randomBytes, randomInt, sign, webcrypto, X509Certificate } from 'node:crypto';
+import { createHmac, randomBytes, randomInt, sign, webcrypto, X509Certificate } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { isIPv4 } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { base64url, readPairingRequest, sealPairing, syncProofBytes } from '../../src/core/sync-pairing-code.js';
 import { sealPrivateCredential } from '../../src/core/private-sync-code.js';
 import { describeSyncDevice } from './device-info.mjs';
@@ -13,6 +14,7 @@ import { vaultRecords } from '../../src/core/sync-vault-records.js';
 import { syncAccountSeed } from '../../src/core/dev-appearance-sync.js';
 import { publicUserCode } from '../../src/shared/public-sync-account.js';
 import { publicSharePath, publicViewPath } from '../../src/shared/public-sync-view.js';
+import { PUBLIC_INVITE_PATH, publicBindingTarget, publicInviteCode } from '../../src/shared/public-sync-invite.js';
 import { EXISTING_SYNC_FILE, openAppearanceSyncData, readJson, send, syncOrigins } from '../appearance-sync.mjs';
 import { equal, hash, isToken, openState, requireValue, SyncError, token } from './state.mjs';
 import { openPublicVaults, VAULT_BYTES } from './public-vault.mjs';
@@ -44,7 +46,8 @@ const shareAssets = new Map([
 ]);
 const pairingPaths = new Set(['/v1/proof', '/v1/bind', '/v1/recover', '/v1/confirm', '/v1/unbind',
   '/v1/private/request', '/v1/private/join', '/v1/private/release', '/v1/private/view', '/v1/private/bind-credential', PREFERENCES_SYNC_PATH, BACKUP_READ_PATH, SYNC_CHANGES_PATH]);
-const vaultPaths = new Set(['/v2/vault/register', '/v2/vault/exchange', '/v2/vault/backup', publicViewPath, '/v2/migrate/read', '/v2/migrate/stage', PUBLIC_CHANGES_PATH]);
+const vaultPaths = new Set(['/v2/vault/register', '/v2/vault/join', '/v2/vault/exchange', '/v2/vault/backup', publicViewPath, '/v2/migrate/read', '/v2/migrate/stage',
+  PUBLIC_CHANGES_PATH, PUBLIC_INVITE_PATH]);
 const nonceFormat = /^[A-Za-z0-9_-]{22}$/;
 const maxAdminBody = 128 * 1024;
 const setupNetworkPaths = ['/admin/status', '/admin/network', '/admin/cancel', '/admin/public/enable'];
@@ -52,6 +55,13 @@ const httpUrl = port => new URL(`http://${host}:${port}`).origin;
 const endpointUrl = ({ tls, domain, port }) => new URL(`${tls ? 'https' : 'http'}://${domain || host}:${port}`).origin;
 const asInvite = config => ({ ...config, ipv4: host, local: true });
 const isLocalDomain = domain => !domain || /^(?:[a-z0-9-]+\.)*localhost$/.test(domain) || isIPv4(domain) && domain.startsWith('127.');
+const isLan = value => /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(value) && isIPv4(value);
+const isPublicIp = value => isIPv4(value) && !isLan(value) &&
+  !/^(?:0\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|127\.|169\.254\.|192\.0\.[02]\.|198\.(?:18\.|19\.|51\.100\.)|203\.0\.113\.|22[4-9]\.|2[34]\d\.|25[0-5]\.)/.test(value);
+const localAddresses = check => Object.entries(networkInterfaces()).flatMap(([name, entries]) => entries
+  .filter(item => !item.internal && check(item.address)).map(({ address }) => ({ name, address })));
+const adminAuthorization = ['status', 'enroll', 'pair', 'credential', 'remove', 'restore', 'promote', 'mirror', 'refresh', 'https', 'stop'];
+const adminProof = (secret, value) => createHmac('sha256', secret).update(value).digest('hex');
 
 const listen = (server, port, address = host) => new Promise((ready, reject) => {
   server.once('error', reject);
@@ -71,7 +81,8 @@ function safeHandler(handler) {
       if (response.destroyed) return;
       if (response.headersSent) return response.destroy();
       const status = error instanceof SyncError ? error.status : error instanceof RangeError ? 413 : error instanceof SyntaxError ? 400 : 500;
-      send(response, status, { error: error instanceof SyncError ? error.message : status === 500 ? 'storage_error' : 'invalid_request' });
+      send(response, status, { error: error instanceof SyncError ? error.message : status === 500 ? 'storage_error' : 'invalid_request',
+        ...(error instanceof SyncError && error.details !== undefined && { details: error.details }) });
     });
   };
 }
@@ -117,14 +128,21 @@ function statusOf(config) {
 export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = false, port = 17429, adminPort = 17430, now = Date.now,
   interval = true, allowedOrigins = syncOrigins, publicNetwork = false, privateNetwork = false, relocate = false, legacyInvitations = false,
   httpsAdmin = false, updateFetch, updateToken, serverUpdateDir, stargazingFetch,
-  setupHost, setupPort = 17431, httpAdminEnabled = Boolean(setupHost) } = {}) {
+  setupHost, setupPort = 17431, httpAdminEnabled = Boolean(setupHost), embedded } = {}) {
   requireValue(!httpsAdmin || publicNetwork, 'https_admin_requires_public_network');
+  requireValue(!embedded || isToken(embedded.secret) && !publicNetwork && !httpAdminEnabled && !legacy &&
+    !relocate && !legacyInvitations, 'invalid_embedded_configuration');
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
   const adminFile = join(dataDir, 'admin-token');
-  const adminPassword = await openAdminPassword(adminFile);
+  const adminPassword = embedded ? null : await openAdminPassword(adminFile);
   let initialSetup = httpAdminEnabled ? await readInitialSetup(dataDir, now) : null;
   const store = openState(join(dataDir, 'sync.sqlite3'), port, now);
-  let adminEntry = validateAdminEntry(store.get('adminEntry') ?? { enabled: httpAdminEnabled, host: setupHost, port: setupPort, path: localAdminPath });
+  if (embedded && store.get('mode') === 'public') {
+    store.close();
+    throw new Error('embedded_private_only');
+  }
+  let adminEntry = validateAdminEntry((!embedded && store.get('adminEntry')) ||
+    { enabled: httpAdminEnabled, host: setupHost, port: setupPort, path: localAdminPath });
   let httpAdmin, httpAdminError;
   const changes = openSyncChanges(store);
   const vaults = openPublicVaults(store, now, changes);
@@ -134,12 +152,16 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
   try { data = await openAppearanceSyncData({ file: dataFile ?? join(dataDir, 'store.json'), catalogue,
     history: openPrivateHistory(store, changes) }); }
   catch (error) { store.close(); throw error; }
-  const updates = await openUpdateMirror({ dataDir, enabled: () => store.get('updateMirror') !== false,
-    auto: interval, fetchImpl: updateFetch, token: updateToken, now });
+  const mirrorEnabled = () => embedded ? store.get('updateMirror') === true : store.get('updateMirror') !== false;
+  const updates = await openUpdateMirror({ dataDir, enabled: mirrorEnabled, auto: interval,
+    pollInterval: embedded ? 15 * 60000 : undefined, fetchImpl: updateFetch, token: updateToken, now });
   const serverUpdate = openServerUpdate(serverUpdateDir);
   const stargazingEnabled = () => store.get('stargazing') !== false;
   const stargazing = openStargazing({ enabled: stargazingEnabled, fetchImpl: stargazingFetch, now });
   let network = store.get('network'), active, candidate, admin, counter, closed = false, migrationError = '', retryAt = 0;
+  let embeddedHttps, embeddedHttpsError;
+  const adminRequests = embedded && new Map();
+  if (embedded) network = { active: { port, tls: false, domain: '', redirectPort: 0 }, candidate: null, revision: 1 };
   let legacyPort = legacy ? store.get('legacyPort') : null;
   let pending = Promise.resolve();
   const sessions = new Map(), attempts = new Map(), httpsAdminAttempts = new Map(), privateRequests = new Map();
@@ -199,9 +221,12 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
     const item = privateRequests.get(pin);
     requireValue(item, 'private_request_expired', 404);
     const inviteToken = token();
-    const entry = store.issue({ ...item, inviteToken, privatePair: true });
+    const entry = store.issue({ ...item, inviteToken, privatePair: true, parallel: Boolean(embedded) });
     try {
-      const code = await sealPairing(item.recipient, asInvite((candidate ?? active).config),
+      const endpoint = item.origin ? new URL(item.origin) : null;
+      const config = endpoint ? { tls: endpoint.protocol === 'https:', domain: endpoint.hostname,
+        port: Number(endpoint.port || (endpoint.protocol === 'https:' ? 443 : 80)) } : (candidate ?? active).config;
+      const code = await sealPairing(item.recipient, asInvite(config),
         Math.floor(entry.expires / 1000), store.identity.signer, inviteToken);
       privateRequests.delete(pin);
       return { code };
@@ -233,14 +258,18 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
     return response.writeHead(308, { Location: endpointUrl(config) + path }).end();
   }
 
-  async function openData(config, enabled = true, previous = null) {
+  async function openData(config, enabled = true, previous = null, kind) {
     const listener = { config, enabled, challenges: new Map(), redirect: null };
     const handler = safeHandler(async (request, response) => {
       requireValue(listener.enabled, 'listener_unavailable', 503);
       const current = listener.config;
       const origins = [current.domain, host].filter(Boolean).map(domain => endpointUrl({ ...current, domain }));
-      const external = externalEndpoint(current);
-      const authorities = current.domain && (current.tls || external) ? origins.slice(0, 1) : origins;
+      const local = request.socket.localAddress;
+      const remote = request.socket.remoteAddress;
+      const lan = kind === 'lan' && isLan(local) && isLan(remote);
+      const external = kind === 'https' || lan || externalEndpoint(current);
+      const authorities = lan ? [`http://${local}:${current.port}`] :
+        current.domain && (current.tls || external) ? origins.slice(0, 1) : origins;
       checkHost(request, authorities.map(origin => new URL(origin).host), external);
       const tls = publicConfig();
       // A private client can still discover the signed HTTPS address before migrating its history.
@@ -248,7 +277,8 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
       if (!current.tls && (publicMode() || tls && !discovery)) return redirectToHttps(request, response, tls);
       const browserOrigin = request.headers.origin;
       const bridgeOrigin = request.headers[SYNC_SOURCE_HEADER.toLowerCase()];
-      const usingBridge = !current.tls && external && request.method === 'POST' && allowedOrigins.has(bridgeOrigin) &&
+      const usingBridge = !current.tls && (external || kind === 'lan' && remote === host) &&
+        request.method === 'POST' && allowedOrigins.has(bridgeOrigin) &&
         (!browserOrigin || /^(?:null|(?:chrome|moz|safari-web)-extension:\/\/[^/]+)$/.test(browserOrigin));
       const origin = usingBridge ? bridgeOrigin : browserOrigin;
       if (httpsAdmin && publicMode() && current.tls && adminPathMatches(request.url, adminEntry.path)) {
@@ -266,6 +296,7 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
         response.writeHead(disabled ? 403 : 200, { 'Content-Type': type + '; charset=utf-8', 'X-Robots-Tag': 'noindex, nofollow' });
         return response.end(disabled ? asset.replace('<body>', '<body data-preview-disabled>') : asset);
       }
+      if (embedded && vaultPaths.has(request.url)) return send(response, 404, { error: 'not_found' });
       if (!pairingPaths.has(request.url) && !vaultPaths.has(request.url) && request.url !== STARGAZING_SYNC_PATH) {
         requireValue(!publicMode(), 'public_mode_required', 404);
         const url = new URL(request.url, origins[0]);
@@ -335,14 +366,20 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
         }
         if (request.url.endsWith('/backup')) {
           requireValue(isToken(body.device));
-          vaults.authenticate(body);
+          vaults.noteBackup(body);
           const reply = backupReads.download('public:' + body.vault + ':' + body.device, () => vaults.snapshot(body.vault));
           await serialize(() => confirmCandidate(listener, request.socket.remoteAddress));
           return send(response, 200, reply);
         }
-        if (request.url.endsWith('/register')) {
+        if (request.url === '/v2/vault/register' || request.url === PUBLIC_INVITE_PATH) {
           attempt('vault-register:' + request.socket.remoteAddress, 15, 3600000);
-          vaults.register(body);
+          const invitation = request.url === PUBLIC_INVITE_PATH ? body.invitation : undefined;
+          requireValue(request.url !== PUBLIC_INVITE_PATH || isToken(invitation), 'public_invite_unavailable', 409);
+          vaults.register(body, invitation);
+          return send(response, 200, { signer: store.identity.signer, revision: network.revision });
+        }
+        if (request.url === '/v2/vault/join') {
+          vaults.join(body, request.socket.remoteAddress);
           return send(response, 200, { signer: store.identity.signer, revision: network.revision });
         }
         if (request.url.endsWith('/exchange')) {
@@ -393,7 +430,8 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
         requireValue(privateRequests.size < 100, 'rate_limited', 429);
         let pin;
         do { pin = String(randomInt(10000)).padStart(4, '0'); } while (privateRequests.has(pin));
-        privateRequests.set(pin, { recipient, request: body.request.trim(), requestId: base64url(recipient.id), expires: now() + 5 * 60000 });
+        privateRequests.set(pin, { recipient, request: body.request.trim(), requestId: base64url(recipient.id),
+          expires: now() + 5 * 60000, ...(embedded && { origin: address }) });
         return send(response, 200, { pin });
       }
       if (request.url === '/v1/private/join') {
@@ -421,13 +459,14 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
         listener.challenges.set(challenge, time + 60000);
         const proof = { nonce: body.nonce, origin: address, revision: network.revision, challenge,
           next: listener === active && candidate?.enabled ? endpointUrl(candidate.config) : null,
-          ...(body.stargazing === true && { stargazing: stargazingEnabled() }) };
+          ...(body.stargazing === true && { stargazing: stargazingEnabled() }),
+          ...(embedded && body.privateOnly === true && { privateOnly: true }) };
         const signature = sign('sha256', syncProofBytes(proof), { key: store.identity.privateKey, dsaEncoding: 'ieee-p1363' });
         return send(response, 200, { ...proof, signature: signature.toString('base64url') });
       }
       if (request.url === '/v1/bind') {
         attempt('bind:' + request.socket.remoteAddress, 120, 60000);
-        return send(response, 200, store.bind(body, existingKeyFor(body.gameKey)));
+        return send(response, 200, store.bind(body, existingKeyFor(body.gameKey), { parallel: Boolean(embedded) }));
       }
       if (request.url === '/v1/recover') {
         attempt('recover:' + request.socket.remoteAddress, 20, 60000);
@@ -453,7 +492,7 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
     listener.server = config.tls
       ? https.createServer({ ...settings, cert: config.cert, key: config.key, minVersion: 'TLSv1.2' }, handler)
       : http.createServer(settings, handler);
-    await listen(listener.server, config.port, externalEndpoint(config) ? '0.0.0.0' : host);
+    await listen(listener.server, config.port, kind || externalEndpoint(config) ? '0.0.0.0' : host);
     listener.config = { ...config, port: listener.server.address().port };
     try {
       if (config.redirectPort) {
@@ -462,6 +501,89 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
       }
     } catch (error) { await closeServer(listener.server); throw error; }
     return listener;
+  }
+  function embeddedEndpoints() {
+    return localAddresses(isLan).map(({ name, address }) => ({ name, url: `http://${address}:${active.config.port}` }));
+  }
+  function embeddedStatus() {
+    const { active: count, accounts, primaryReady } = store.list();
+    return { api: 1, version: embedded.version, count, primaryReady, endpoints: embeddedEndpoints(),
+      https: embeddedHttps && endpointUrl(embeddedHttps.config), httpsError: embeddedHttpsError, publicIps: localAddresses(isPublicIp),
+      updates: updates.status(), accounts: accounts.filter(row => !row.revoked || row.recoverUntil)
+        .map(({ id, userCode, role, recoverUntil }) => ({ id, userCode, role, recoverUntil })) };
+  }
+  async function setEmbeddedHttps(body) {
+    const config = body.enabled ? validateConfig({ ...body, tls: true, redirectPort: 0 }, embeddedHttps?.config ?? {}, true, true) : null;
+    requireValue(!config || config.domain && !isLocalDomain(config.domain) &&
+      (!isIPv4(config.domain) || isPublicIp(config.domain)) &&
+      ![active.config.port, admin.address().port].includes(config.port), 'invalid_embedded_https');
+    const previous = embeddedHttps;
+    if (config && previous?.config.port === config.port) {
+      previous.server.setSecureContext({ cert: config.cert, key: config.key, minVersion: 'TLSv1.2' });
+      store.set('embeddedHttps', config);
+      previous.config = config;
+    } else {
+      const next = config && await openData(config, true, null, 'https');
+      try { store.set('embeddedHttps', config); }
+      catch (error) { await closeData(next); throw error; }
+      embeddedHttps = next;
+      await closeData(previous);
+    }
+    embeddedHttpsError = undefined;
+  }
+  async function handleEmbedded(request, response) {
+    const action = request.url.slice('/embedded/'.length);
+    const challenge = request.headers['x-sgs-sync-challenge'];
+    const issued = typeof challenge === 'string' && /^\d{13}:[a-f0-9]{32}$/.test(challenge) && Number(challenge.slice(0, 13));
+    const time = Date.now();
+    requireValue(request.url.startsWith('/embedded/') && adminAuthorization.includes(action) &&
+      !request.headers.origin && issued && Math.abs(time - issued) <= 15000 && !adminRequests.has(challenge) &&
+      equal(request.headers['x-sgs-sync-auth'], adminProof(embedded.secret, 'request:' + action + ':' + challenge)), 'not_found', 404);
+    for (const [key, expires] of adminRequests) if (expires < time) adminRequests.delete(key);
+    adminRequests.set(challenge, issued + 15000);
+    response.setHeader('X-SGS-Sync-Proof', adminProof(embedded.secret, 'response:' + action + ':' + challenge));
+    if (request.method === 'GET' && action === 'status') return send(response, 200, embeddedStatus());
+    requireValue(!closed, 'listener_unavailable', 503);
+    const body = await readPost(request, action === 'https' ? maxAdminBody : 4096);
+    const result = await serialize(async () => {
+      switch (action) {
+        case 'enroll': {
+          const { request: code, requestId, userCode, device } = body;
+          const recipient = await readPairingRequest(webcrypto, code).catch(() => null);
+          const accountId = String(Number(userCode));
+          requireValue(recipient && base64url(recipient.id) === requestId && publicUserCode(userCode) && isToken(device), 'invalid_binding');
+          const gameKey = hash(syncAccountSeed(accountId));
+          const existing = store.authenticate('Bearer ' + device);
+          const inviteToken = existing ? null : token();
+          const item = inviteToken && store.issue({ request: code, requestId, inviteToken, privatePair: true, parallel: true });
+          let binding;
+          try { binding = store.bind({ ...body, gameKey, invite: inviteToken }, existingKeyFor(gameKey), { automatic: true, parallel: true }); }
+          catch (error) { if (item) store.revoke('invitation', item.id); throw error; }
+          return { account: binding.account, signer: store.identity.signer, origin: endpointUrl(active.config), revision: network.revision };
+        }
+        case 'pair': return issuePrivate(body.pin);
+        case 'credential': {
+          requireValue([embeddedHttps && endpointUrl(embeddedHttps.config), ...embeddedEndpoints().map(item => item.url)]
+            .some(origin => origin && origin === body.origin), 'invalid_endpoint');
+          const { gameKey, grant, expires } = store.issuePrivateGrant();
+          return { expires, code: await sealPrivateCredential(webcrypto, gameKey, { origin: body.origin, signer: store.identity.signer, grant }) };
+        }
+        case 'remove': await data.serialize(() => store.revoke('account', body.id)); break;
+        case 'restore': await data.serialize(() => store.restoreChild(body.id)); break;
+        case 'promote': store.promoteChild(body.id); break;
+        case 'mirror':
+          requireValue(typeof body.enabled === 'boolean');
+          store.set('updateMirror', body.enabled);
+          if (body.enabled) void updates.check();
+          break;
+        case 'refresh': void updates.check(); break;
+        case 'https': await setEmbeddedHttps(body); break;
+        case 'stop': response.once('finish', () => void close()); return { ok: true };
+        default: throw new SyncError(404, 'not_found');
+      }
+      return embeddedStatus();
+    });
+    return send(response, 200, result);
   }
   async function openRedirect(listener, port) {
     const redirect = { listener };
@@ -601,7 +723,7 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
     if (setup) return { ...base, used: Boolean(activeHistory().length || store.privateOwner() || store.archivedStores().length) };
     const info = store.list(), labels = new Map(shared ? [] : data.listAccounts().map(row => [row.key, row.label]));
     return { ...info, accounts: shared ? [] : info.accounts.map(row => ({ ...row, label: labels.get(row.storeKey) ?? row.userCode })),
-      ...base, publicPreview: canPreview(),
+      ...base, publicPreview: canPreview(), publicInvitations: shared && vaults.invitationsEnabled(),
       privateNetwork: !shared && privateNetwork,
       recoveryPending: !shared && store.archivedStores().length > 0,
       updates: { ...updates.status(), url: updateEndpoint ? endpointUrl(updateEndpoint) + '/updates' : null },
@@ -716,7 +838,8 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
       }
     }
     if (publicMode()) requireValue(['/admin/network', '/admin/cancel', '/admin/public/preview', '/admin/public/revoke',
-      '/admin/public/limit', '/admin/updates', '/admin/stargazing', '/admin/server-update'].includes(route),
+      '/admin/public/limit', '/admin/public/invitations', '/admin/public/invite', '/admin/public/invite/list',
+      '/admin/public/invite/show', '/admin/public/invite/delete', '/admin/updates', '/admin/stargazing', '/admin/server-update'].includes(route),
       'public_mode_required', 409);
     switch (route) {
       case '/admin/public/enable':
@@ -749,6 +872,40 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
         requireValue(publicMode(), 'not_public', 409);
         vaults.setAccountLimit(body.limit);
         break;
+      case '/admin/public/invitations':
+        requireValue(publicMode(), 'not_public', 409);
+        vaults.setInvitationsEnabled(body.enabled);
+        break;
+      case '/admin/public/invite': {
+        requireValue(publicMode(), 'not_public', 409);
+        const tls = publicConfig();
+        requireValue(tls, 'https_required', 426);
+        const { id, invitation } = vaults.issueInvitation();
+        return send(response, 200, { id, code: publicInviteCode(endpointUrl(tls), invitation) });
+      }
+      case '/admin/public/invite/list': {
+        requireValue(publicMode(), 'not_public', 409);
+        let digest = null;
+        if (body.code !== undefined && body.code !== '') {
+          requireValue(typeof body.code === 'string' && body.code.length <= 1600, 'invalid_public_invite');
+          let invitation;
+          try { ({ invitation } = publicBindingTarget(body.code)); } catch {}
+          requireValue(invitation, 'invalid_public_invite');
+          digest = hash(invitation);
+        }
+        return send(response, 200, vaults.listInvitations({ before: body.before, filter: body.filter, digest }));
+      }
+      case '/admin/public/invite/show': {
+        requireValue(publicMode(), 'not_public', 409);
+        const tls = publicConfig();
+        requireValue(tls, 'https_required', 426);
+        return send(response, 200, { id: body.id, code: publicInviteCode(endpointUrl(tls), vaults.showInvitation(body.id)) });
+      }
+      case '/admin/public/invite/delete': {
+        requireValue(publicMode(), 'not_public', 409);
+        vaults.deleteInvitation(body.id);
+        return send(response, 200, { ok: true });
+      }
       case '/admin/updates':
         requireValue(typeof body.enabled === 'boolean');
         store.set('updateMirror', body.enabled);
@@ -832,11 +989,21 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
     closed = true;
     clearInterval(counter);
     await pending;
-    await Promise.all([closeData(active), closeData(candidate, active?.redirect), closeServer(admin), closeServer(httpAdmin), updates.close()]);
-    await data.close();
-    store.close();
+    try {
+      await Promise.all([closeData(active), closeData(candidate, active?.redirect), closeData(embeddedHttps),
+        !embedded && closeServer(admin), closeServer(httpAdmin), updates.close()]);
+      await data.close();
+      store.close();
+    } finally { if (embedded) await closeServer(admin); }
   }
   try {
+    if (embedded) {
+      admin = http.createServer(settings, safeHandler((request, response) => {
+        checkHost(request, [new URL(httpUrl(admin.address().port)).host]);
+        return handleEmbedded(request, response);
+      }));
+      await listen(admin, adminPort);
+    }
     if (relocate) {
       requireValue(!publicMode() && store.privateOwner(), 'primary_required', 409);
       store.transaction(() => {
@@ -848,20 +1015,28 @@ export async function startManagedSync({ dataDir, dataFile, catalogue, legacy = 
     if (publicMode() && store.get('plaintextCleanupPending')) {
       await finishConversion();
     }
-    active = await openData(network.active);
+    active = await openData(network.active, true, null, embedded && 'lan');
     if (network.active.port === 0) save({ ...network, active: active.config });
     if (legacy && legacyPort === null) {
       legacyPort = active.config.port;
       store.set('legacyPort', legacyPort);
     }
     await serialize(settle);
-    admin = http.createServer(settings, safeHandler((request, response) => {
-      const address = httpUrl(admin.address().port);
-      checkHost(request, [new URL(address).host]);
-      return handleAdmin(request, response, address);
-    }));
-    await listen(admin, adminPort);
-    if (adminEntry.enabled) {
+    if (embedded) {
+      const config = store.get('embeddedHttps');
+      if (config) {
+        try { await setEmbeddedHttps({ ...config, enabled: true }); }
+        catch (error) { embeddedHttpsError = error.code || error.message; }
+      }
+    } else {
+      admin = http.createServer(settings, safeHandler((request, response) => {
+        const address = httpUrl(admin.address().port);
+        checkHost(request, [new URL(address).host]);
+        return handleAdmin(request, response, address);
+      }));
+      await listen(admin, adminPort);
+    }
+    if (!embedded && adminEntry.enabled) {
       try { httpAdmin = await openHttpAdmin(adminEntry.port); }
       catch (error) {
         if (!(error instanceof SyncError)) throw error;

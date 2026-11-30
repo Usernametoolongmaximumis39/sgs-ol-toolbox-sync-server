@@ -1,8 +1,8 @@
 # 三国杀 OL 工具箱同步服务端
 
-为工具箱同步设置、账本和战绩，也可镜像 Lite 核心与插件更新。新实例默认私有，服务器可以读取私有同步数据。公共模式允许多个用户分别绑定，工具箱在上传前加密数据，默认最多绑定 10 个账号。分享查看默认开启，查看者需要分享凭据及六位码。
+这个服务为工具箱同步设置、账本和战绩，也能镜像 Lite 核心与插件更新。新实例从**私有模式**启动。私有模式面向自己或同组账号，服务器可以读取同步数据。公共模式允许多个用户分别绑定，工具箱先加密数据再上传，连接使用 HTTPS。公共模式默认允许绑定 10 个账号。
 
-[发行版与下载](https://github.com/Usernametoolongmaximumis39/sgs-ol-toolbox-sync-server/releases/latest) · [AI Agent 操作手册](AGENTS.md) · [llms.txt](llms.txt)
+[正式版下载](https://github.com/Usernametoolongmaximumis39/sgs-ol-toolbox-sync-server/releases/latest) · [AI 助手操作手册](AGENTS.md) · [文档索引](llms.txt)
 
 ## 先选私有或公共
 
@@ -16,15 +16,15 @@
 
 ## 一键安装
 
-安装程序下载此仓库最新的正式 Release，校验 SHA-256，安装专用 Node.js，并设置开机启动。Ubuntu、Debian 通过 systemd 运行，Windows Server 原生通过任务计划程序运行。
+在**目标服务器**执行对应系统的命令。安装器下载并校验 GitHub 正式版运行包，放置专用 Node.js，设置开机启动。安装完成后保存终端显示的管理员密码。
 
-新实例默认以**私有同步**运行。安装程序默认启用 HTTP 管理页，安装后可直接在自己的电脑打开终端打印的链接。在云安全组将管理端口 TCP `17431` 放行给自己的公网 IP。主机防火墙启用时，也要放行该连接。
+首次安装会开启公网 HTTP 管理入口，默认使用 TCP 17431。若要从自己的电脑打开它，在云安全组和主机防火墙中只允许**操作者自己的公网 IP**访问这个端口。HTTP 登录流量未加密。
 
 如果目标服务器下载 Node.js 较慢，可直接使用[通过镜像下载 Node.js](#通过镜像下载-nodejs)的命令。
 
 ### Ubuntu 或 Debian
 
-适用 Ubuntu 22.04／24.04 LTS、Debian 12／13 等采用 systemd 的 x64 或 ARM64 主机。通过 SSH 登录服务器，执行以下命令。
+适用 Ubuntu 22.04／24.04 LTS、Debian 12／13 等使用 systemd 的 x64 或 ARM64 主机。通过 SSH 登录服务器，使用有 sudo 权限的账号执行。下载命令需要 curl。
 
 ```sh
 installer=$(mktemp)
@@ -35,25 +35,31 @@ rm -f "$installer"
 test "$result" -eq 0
 ```
 
-可用 `--host SERVER_PUBLIC_IP_OR_DNS` 指定管理页只接受一个 IPv4 或域名。端口冲突时可加 `--sync-port 18429 --admin-port 18430 --setup-port 18431`，其中 `--setup-port` 设置 HTTP 管理端口。安装在 `/opt/sgs-toolbox-sync`，数据在 `/var/lib/sgs-toolbox-sync`。服务名为 `sgs-toolbox-sync.service`，可用 `sudo journalctl -u sgs-toolbox-sync -n 50` 查看启动日志。
+默认 systemd 服务为 `sgs-toolbox-sync.service`，程序目录为 `/opt/sgs-toolbox-sync`，数据目录为 `/var/lib/sgs-toolbox-sync`。
+
+首次安装可向 `sudo sh "$installer"` 追加参数。`--host SERVER_PUBLIC_IP_OR_DNS` 限定 HTTP 管理网址中的主机名，填写域名或 IPv4。端口冲突时可指定三个不同的端口，例如 `--sync-port 18429 --admin-port 18430 --setup-port 18431`。`--setup-port` 控制公网 HTTP 管理端口。
 
 ### Windows Server
 
-适用 x64 Windows Server 2019、2022 和 2025。通过远程桌面打开 **64 位管理员 PowerShell**。
+适用 x64 Windows Server 2019、2022 和 2025。在服务器上打开 **64 位管理员 PowerShell** 执行。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'sgs-install-windows.ps1'
-Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/Usernametoolongmaximumis39/sgs-ol-toolbox-sync-server/releases/latest/download/install-windows.ps1' -OutFile $installer
+$installer = Join-Path $env:TEMP ('sgs-install-' + [guid]::NewGuid() + '.ps1')
 try {
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
-  if ($LASTEXITCODE) { throw "Installer failed (exit $LASTEXITCODE)" }
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/Usernametoolongmaximumis39/sgs-ol-toolbox-sync-server/releases/latest/download/install-windows.ps1' -OutFile $installer
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
+    if ($LASTEXITCODE) { throw "Installer failed (exit $LASTEXITCODE)" }
 }
-finally { Remove-Item -LiteralPath $installer }
+finally {
+    Remove-Item -LiteralPath $installer -ErrorAction SilentlyContinue
+}
 ```
 
-可用 `-HostName 'SERVER_PUBLIC_IP_OR_DNS'` 指定管理页只接受一个 IPv4 或域名。端口冲突时可加 `-SyncPort 18429 -AdminPort 18430 -SetupPort 18431`，其中 `-SetupPort` 设置 HTTP 管理端口。默认任务名是 `sgs-toolbox-sync`，可在「任务计划程序」查看运行状态。安装目录为 `%ProgramFiles%\sgs-toolbox-sync`，数据在其下的 `data` 目录。
+默认计划任务名为 `sgs-toolbox-sync`，程序目录为 `%ProgramFiles%\sgs-toolbox-sync`，数据位于其下的 `data`。
 
-在 Windows 防火墙允许首次访问时，把下方 `YOUR_PUBLIC_CLIENT_IP` 换成**操作者自己的公网 IP**。
+首次安装可向 `-File $installer` 后追加 `-HostName 'SERVER_PUBLIC_IP_OR_DNS'`，限定 HTTP 管理网址中的域名或 IPv4。端口冲突时可指定 `-SyncPort 18429 -AdminPort 18430 -SetupPort 18431`。`-SetupPort` 控制公网 HTTP 管理端口。
+
+如果需要添加 Windows 防火墙规则，在同一个管理员 PowerShell 中执行下面的命令。把 `YOUR_PUBLIC_CLIENT_IP` 和 `17431` 换成操作者公网 IP 和实际管理端口。云安全组也要放行同一个来源和端口。
 
 ```powershell
 New-NetFirewallRule -DisplayName 'SGS HTTP admin' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 17431 -RemoteAddress 'YOUR_PUBLIC_CLIENT_IP'
@@ -92,14 +98,17 @@ finally {
 
 ## 第一次打开管理面板
 
-安装完成后，打开终端显示的 `HTTP admin link`。未指定域名时，安装程序通过 [ipify](https://www.ipify.org/) 查询公网 IPv4 用于显示链接。若输出 `SERVER_PUBLIC_IP_OR_DNS`，将其替换为云控制台显示的公网 IPv4 或服务器域名。HTTP 登录流量未加密。
+打开安装输出中的 `HTTP admin link`。如果其中还是 `SERVER_PUBLIC_IP_OR_DNS`，换成云控制台里的服务器公网 IPv4 或域名。未显式指定主机名时，安装器会尝试用 ipify 查询公网 IPv4 来显示链接。
 
-| 用途 | 默认地址 | 使用的凭据 |
+| 用途 | 默认地址或示例 | 凭据 |
 | --- | --- | --- |
-| HTTP 管理 | `http://服务器公网地址:17431/admin/` | 管理员密码。配置全新公共实例也可用 `First setup code`，有效 60 分钟 |
+| 公网 HTTP 管理 | `http://服务器公网地址:17431/admin/` | 管理员密码。配置全新公共实例也可用首次设置码 |
 | 本机应急管理 | `http://127.0.0.1:17430/admin/` | 管理员密码 |
-| 初始私有同步 | `http://127.0.0.1:17429` | 工具箱的私有配对凭据 |
-| 公共同步和 HTTPS 管理 | `https://同步域名:8888` 与同地址的 `/admin/` | HTTPS 管理使用管理员密码 |
+| 初始私有同步 | `http://127.0.0.1:17429` | 工具箱生成四位配对码，由管理员签发绑定凭据 |
+| 公共同步 | `https://sync.example.com:8888` | 在工具箱内绑定。换设备时用公共恢复凭据 |
+| 公共实例的 HTTPS 管理 | `https://sync.example.com:8888/admin/` | 管理员密码 |
+
+`First setup code` 自生成起有效 60 分钟，只用于通过公网 HTTP 给全新实例配置 HTTPS 和转公共。用 `Initial admin password` 登录可以管理私有配对、修改管理入口等。首次成功登录 HTTPS 后台会使设置码失效。HTTP 管理入口由「管理入口」中的开关控制。已有实例以保存的地址、端口和路径为准。
 
 ## 绑定私有服务器
 
@@ -107,8 +116,6 @@ finally {
 2. 在工具箱打开「管理 → 云同步 → 私有服务器 → 四位码」。如需填写自己的地址，展开「更改私有服务器地址」，填写同步地址，再点击「生成四位配对码」。
 3. 在 5 分钟内把四位码填到服务端管理页的「私有配对」，点击「生成加密凭据」。把凭据粘回发起配对的工具箱，点击「同意并绑定私有服务器」。该凭据限用一次，有效 10 分钟。
 4. 工具箱提示「私有服务器绑定成功」后，核对服务端的账号和设备。主账号建立后，新设备也可先登录同一个游戏主账号，再用管理页生成的「主账号绑定凭据」配对。该凭据限用一次，有效 15 分钟。
-
-手动部署需要跨设备私有同步时，在原启动命令中增加 `--private-network`。一键安装已经启用。
 
 ## 更换同步地址或端口
 
@@ -119,8 +126,8 @@ finally {
 
 ## 开启公共同步
 
-1. 将同步域名的 DNS A 记录指向服务器公网 IPv4，为该域名签发受信任的证书。准备 PEM 格式的完整证书链和私钥，并在云安全组和主机防火墙允许选定的 HTTPS TCP 端口，例如 `8888`。
-2. 使用 HTTP 管理页时，在服务器上执行下面的命令放置证书文件，把示例路径换成实际路径。私钥留在服务器上。本机应急管理和 HTTPS 管理页可以选择 PEM 文件。
+1. 将同步域名的 DNS A 记录指向服务器公网 IPv4。取得该域名受信任的 PEM 完整证书链与对应私钥。在云安全组和主机防火墙放行独立的 HTTPS 同步端口，例如 TCP 8888。
+2. 按正在使用的管理入口准备证书。通过本机应急页可以直接选择 PEM 文件。通过公网 HTTP 管理时，先在服务器的数据目录放好 `setup-fullchain.pem` 和 `setup-privkey.pem`，再到网页保存。下方命令采用默认实例名与路径。执行前替换证书源路径，自定义实例则同时替换数据目录和 Linux 服务账号。
 
    Ubuntu／Debian
 
@@ -140,20 +147,30 @@ finally {
 3. 在「网络设置」填写同步域名和不同于旧端口的 HTTPS **同步端口**，启用「SSL 证书」，点击「保存网络设置」。从服务器外访问 `https://同步域名:端口/health`。收到 HTTP 200 和 `"ok":true` 表示同步端口已走通，此时 `mode` 仍是 `private`。已有私有绑定可在准备历史时认证新端口。全新实例可以先转公共，再由首位已绑定的工具箱实际同步来确认新端口。端口何时转正见[更换同步地址或端口](#更换同步地址或端口)。
 4. 已有私有历史时，用管理员密码管理实例。分别登录每个有历史的游戏账号，在工具箱「云同步」选择「准备转为公共模式」，等后台显示历史均已就绪。若有移除账号处于 30 天恢复期，先恢复账号或等待恢复期结束。全新实例可以直接进入下一步。
 5. 展开「转为公共服务器」，输入 `转为公共` 并确认。转换会停用旧私有授权并清理服务在线使用的明文历史。这一步不可逆。所有已准备账号随后应在工具箱点击「启用已准备的公共连接」，并保存公共恢复凭据。
-6. 再访问同步地址的 `/health`，确认 `mode` 是 `public`。此时可以打开 HTTPS 管理页，默认路径 `/admin/`，已改过路径就使用当前路径。浏览器信任证书后再用管理员密码登录。首次成功登录 HTTPS 后台会使首次设置码失效。HTTP 管理入口仍由「管理入口」中的开关控制。使用文件配置证书的实例验证完成后，可以删除第 2 步复制的两份临时 PEM。
-7. 新用户在工具箱「管理 → 云同步 → 公共服务器」填写 HTTPS 同步地址并完成绑定。核对工具箱能实际同步。管理员可在后台调整绑定上限和分享开关。
+6. 再访问同步地址的 `/health`，确认 `mode` 是 `public`。此时可以打开 HTTPS 管理页，默认路径 `/admin/`，已改过路径就使用当前路径。浏览器信任证书后再用管理员密码登录。使用文件配置证书的实例验证完成后，可以删除第 2 步复制的两份临时 PEM。
+7. 默认向新用户分发同步地址，例如 `https://sync.example.com:8888`。开启管理页「使用一次性邀请码」后，点击「生成一次性邀请码」并把码发给新用户。用户在工具箱「管理 → 云同步 → 公共服务器」粘贴地址或邀请码。使用邀请码需要支持此功能的工具箱版本。邀请码可以不限量生成，成功绑定后用掉一份。账号名额已满时，未用的码可等名额释放后再用。
+8. 后台按用户码统计名额。管理员可将上限设为 0 暂停新增账号。已登记用户码的账号仍可直接用 HTTPS 地址和端口绑定更多设备，各设备独立存储并共用一个账号名额。需要接续原设备的历史时，使用原设备的公共恢复凭据。恢复凭据含写入授权。旧绑定可从「补登或更新后台账号资料」登记。
+9. 公共分享默认开启，可在后台关闭。接收人打开 HTTPS 分享链接并输入六位查看码即可在浏览器查看账本流水与战绩，无需登录游戏。通过该网页查看需要信任服务器提供的页面代码。仍可在工具箱使用分享凭据和查看码。请分开发送链接和六位码。
+
+「管理邀请码」可以筛选已使用和未使用的码，也可粘贴完整邀请码查询。已使用的码显示绑定时的用户码、昵称和使用时间。未使用的码可以在后台删除，删除后立即失效。升级后生成的码可在使用前重新查看。升级前的未使用码可凭原码查询，仍可以绑定。升级前已使用的码没有可恢复的历史。
 
 ## 关闭 HTTP 管理或更换路径
 
-用管理员密码登录后打开「管理入口」。关闭「允许公网 HTTP 管理」并保存，服务立即释放 HTTP 管理端口。修改「公网管理路径」并保存，新路径同时用于公网 HTTP 和 HTTPS 管理，原路径立即失效。路径由一个以小写字母开头的片段组成，可含数字、下划线或连字符，例如 `/control/`。公共同步地址和服务探针 `/health` 使用各自的路径。
+1. 使用管理员密码打开「管理入口」。关闭「允许公网 HTTP 管理」后点击「保存管理入口」，HTTP 管理端口随即停止接受新连接。
+2. 更换「公网管理路径」时可以填写 `/control/`。路径由一个 1–32 字符的片段组成，以小写字母开头，其余字符可用小写字母、数字、下划线或连字符。`health`、`ledger`、`updates`、`v1`、`v2` 为保留名称。保存后公网 HTTP 和 HTTPS 管理都使用新路径。本机应急继续用 `/admin/`。
+3. 若修改 HTTP 管理端口，同步调整云安全组和主机防火墙的规则。在新地址验证登录。需要修复路径或重新开启公网 HTTP 时，登录 HTTPS 管理页或回到本机应急页。需要浏览器访问但服务器没有桌面时，支持 SSH 的主机可转发应急端口。
 
-HTTP 端口修改后，在云安全组和主机防火墙放行新端口。旧实例升级时也能从「管理入口」启用 HTTP。误关闭时可从 HTTPS 后台，或在服务器本机打开 `http://127.0.0.1:17430/admin/`，重新启用入口。
+下面的 SSH 命令在操作者电脑上运行。将 `USER@SERVER` 替换为自己的服务器登录地址，然后保持 SSH 会话打开，在本机浏览器访问 `http://127.0.0.1:17430/admin/`。自定义应急端口时，将命令两处端口和浏览器网址一起替换。
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:17430:127.0.0.1:17430 USER@SERVER
+```
 
 ## 修改或重置管理员密码
 
-登录正式管理面板后，在「管理员密码」填写当前密码并设置新密码。新密码为 8–128 位，必须包含英文字母与数字，支持标点。保存后现有管理会话全部失效。密码文件保存的是带盐的散列。
+**知道当前密码**时，在管理页「管理员密码」填写当前密码和新密码，点击「保存密码」。新密码为 8–128 字符，至少包含一个英文字母和一个数字。保存后用新密码重新登录。
 
-忘记密码时，在服务器终端执行下列命令。服务会短暂重启，终端显示新密码，保留账号、证书与同步数据。
+**忘记密码**时，在原实例所在的服务器执行对应命令。重置会短暂重启服务，保留账号、证书和同步数据，终端会显示新密码。
 
 Ubuntu／Debian
 
@@ -168,28 +185,65 @@ $maintenance = Join-Path $env:ProgramFiles 'sgs-toolbox-sync\install-windows.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $maintenance -ResetPassword
 ```
 
-通过源码手动部署的实例，先停止服务，再在原数据目录执行 `node tools/appearance-sync.mjs --data-dir /path/to/data --reset-admin-password` 并重新启动。老实例升级后仍可用原密码登录和修改。
+如果安装时指定了自定义服务名，Linux 使用该实例目录下的重置脚本。Windows 使用对应目录下的脚本，并追加 `-ServiceName 实际任务名`。手动部署需要先停止服务，用原运行账号执行 `node tools/appearance-sync.mjs --data-dir /path/to/data --reset-admin-password`，再启动服务。`--data-dir` 必须填写当前实例实际使用的目录。
 
-## 排查同步连接
+## 检查服务和定位故障
 
-| 现象 | 处理方式 |
+| 现象 | 依次检查 |
 | --- | --- |
+| 管理页打不开 | 先在服务器访问应急管理地址，应返回登录页。应急页正常时，继续检查公网地址、保存的管理路径、监听端口、云安全组和主机防火墙。 |
+| 首次设置码无法登录 | 核对是否正在访问公网 HTTP 管理页，以及设置码是否已超时或已用 HTTPS 登录过。日常管理使用管理员密码。 |
+| HTTPS 没有打开或证书不受信 | 查 DNS 是否指向正确的服务器、同步端口是否放行、证书是否覆盖该域名并提供完整证书链。用同步地址的 `/health` 验证。 |
+| HTTPS 的 `/health` 能访问，管理页打不开 | 检查 `mode` 是否为 `public`，管理路径是否修改过。手动启动的实例还要核对是否启用了 `--https-admin`。 |
 | 保存域名或协议时提示 `new_port_required` | 选一个与当前同步端口不同且空闲的端口，检查管理端口、现有监听和防火墙。 |
 | 新端口 `/health` 正常，后台一直等待认证 | 在实际工具箱上完成绑定或触发同步。外部地址从另一台设备验证。后台出现旧端口关闭时间，表示 60 分钟保留期已经开始。 |
-| HTTPS 的 `/health` 可访问，管理页打不开 | 确认 `mode` 已为 `public`，再检查当前后台路径。手动部署还需核对 `--https-admin`。 |
+| 服务端升级后能登录，但工具箱不能同步 | 从工具箱所在网络检查同步地址的 `/health`，再用已绑定的账号验证实际上传和拉取。 |
 
-## 接管观星
+Ubuntu／Debian 的只读检查
 
-管理页「自助观星」中的「接管观星」默认开启。已绑定此服务器的工具箱客户端（核心 0.6.213 起）打开或刷新观星窗口时，从同步服务器读取报表。服务端从 [观星站](https://gx.95chong.cn/) 匿名读取并共享缓存，有效报表会保留来源更新时间。关闭接管后，客户端在下一次读取时恢复直连观星站。
+```sh
+systemctl status sgs-toolbox-sync.service --no-pager
+sudo journalctl -u sgs-toolbox-sync.service -n 50 --no-pager
+curl -fsS http://127.0.0.1:17430/admin/ >/dev/null
+```
 
-## 增量同步
+Windows Server 的只读检查
 
-首次下载完整备份后，支持增量同步的客户端按游标拉取账本、战绩和设置的变化。增量拉取不占用完整备份的下载额度。私有和公共模式均支持，公共模式继续以密文存储记录。私有实例升级时会导入原有历史，保留旧文件备份。
+```powershell
+Get-ScheduledTask -TaskName 'sgs-toolbox-sync' | Select-Object TaskName, State
+Get-ScheduledTaskInfo -TaskName 'sgs-toolbox-sync'
+curl.exe -fsS 'http://127.0.0.1:17430/admin/' -o NUL
+```
+
+`/health` 在**同步地址**上返回服务状态。公网 HTTP 管理端口和本机应急端口用管理页验证。`/health` 成功只说明同步服务在响应，账号权限与数据同步还要通过工具箱确认。
 
 ## 更新服务端
 
-- **Ubuntu／Debian 一键安装**在后台「服务端自更新」里检查和安装新版。更新会短暂重启，健康检查失败时回退。
-- **Windows Server 一键安装**重新执行安装命令下载正式版。检查通过后切换任务版本，保留原密码、端口和数据。新版本启动失败时恢复原任务版本。
-- 手动安装需要 Node.js 22.13 或更新版本。源码目录中执行 `npm ci` 和 `npm start -- --http-admin`，数据目录为 `data/appearance-sync`；首次密码可在数据目录的 `admin-token` 中读取。Linux systemd 手工安装若需自更新，可用 `sh distribution/install-updater.sh INSTALL_ROOT DATA_DIR SERVICE_NAME ADMIN_PORT`，将打印的目录传给 `--server-update-dir`。
+- **Ubuntu／Debian 一键安装实例**在管理页打开「服务端自更新」，依次点击「检查更新」和「安装更新」。systemd 定时任务自动检查可用版本，安装由管理员发起。更新会短暂重启，启动检查失败会尝试回退到上一版。已有 Linux 实例重跑安装器会保留已安装版本。
+- **Windows Server 一键安装实例**在原服务器重新执行 Windows 安装命令。自定义任务名须再次传入 `-ServiceName 实际任务名`。安装器沿用已保存的端口，保留密码和数据。新任务启动检查失败时，安装器尝试恢复上一版任务。
+- **手动部署实例**按原部署方式替换程序版本。使用原数据目录和原启动参数。安装方式、服务名或实际数据目录不确定时，先查看运行进程或服务定义。Linux 手动实例只有配置了 systemd 更新器才有「安装更新」功能。
 
-「更新镜像」管理工具箱的 Lite 核心与插件更新包。「服务端自更新」更新同步服务进程。公共地址的 `/health` 可独立检查同步服务是否在线。
+完成后在管理页核对「服务端自更新」显示的当前版本，并检查应急管理页、同步地址的 `/health` 和已绑定客户端。「更新镜像」控制工具箱客户端的 Lite 核心与插件包下载，「服务端自更新」管理当前服务进程的版本。
+
+## 从源码运行
+
+在独立服务端仓库根目录使用 Node.js 22.13 或更新版本。下面的命令适合在本机启动，默认数据目录是当前目录下的 `data/appearance-sync`。
+
+```sh
+npm ci
+npm start
+```
+
+首次手动启动生成的登录凭据位于数据目录下的 `admin-token`。它可能是初始凭据，也可能是安装或改密后写入的散列。若文件是散列且忘记密码，使用重置流程。默认从 `http://127.0.0.1:17430/admin/` 管理。
+
+- 需要首次开启公网 HTTP 管理时，可加 `npm start -- --http-admin`。已保存的管理入口配置优先。
+- 手动部署允许跨设备私有同步时加 `--private-network`。公网公共同步需要 `--public-network`；还要提供公共 HTTPS 管理页时，加 `--https-admin`。这些选项允许对应监听，仍须在管理页设置同步地址。
+- 手动配置 Linux 自更新需要已有 systemd 服务、root 所有的安装根目录和 `current/server-version.json`，以及由非 root 服务用户拥有的数据目录。以 root 运行 `sh distribution/install-updater.sh INSTALL_ROOT DATA_DIR SERVICE_NAME ADMIN_PORT`，把输出的更新目录作为服务启动参数 `--server-update-dir` 的值。
+
+## 接管观星
+
+管理页「自助观星 → 接管观星」默认开启。核心 0.6.213 起，符合条件的已绑定工具箱通过同步服务器读取观星报表。服务端匿名读取观星站并共享缓存，保留原报表更新时间。关闭后客户端下一次读取会恢复直连观星站。微端连接私有 HTTP 服务时，需要支持该请求的微端接入层。[观星站](https://gx.95chong.cn/)
+
+## 增量同步
+
+首次下载完整备份后，支持增量同步的客户端会记下已读到的位置，之后按游标拉取账本、战绩和设置的变化。增量拉取不消耗完整备份的下载额度。完整备份每台设备的每个账号每小时最多下载一次。私有或公共模式都支持。旧私有实例的历史在升级后导入 SQLite，原有历史文件作为迁移备份保留。

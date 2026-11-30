@@ -1,5 +1,5 @@
 import { MODES, statistics } from './model.js';
-import { winStatistics } from './battle.js';
+import { retainedScope, winStatistics } from './battle.js';
 
 export function sideOf(row, match) {
   if (row.mode === 35) {
@@ -20,6 +20,12 @@ export function sideName(mode, side) {
 // Backfill only from the same observed game, then reject unclassified rows.
 // A legacy protocol SeatID is never evidence of play order.
 export function knownSides(records, matches) {
+  // A confirmed excluded room also identifies its linked legacy row.
+  const excluded = new Set([...records, ...matches].filter(row => !retainedScope(row)).map(row => row.id));
+  if (excluded.size) {
+    records = records.filter(row => !excluded.has(row.id));
+    matches = matches.filter(row => !excluded.has(row.id));
+  }
   const framesById=new Map(records.map(r=>[r.id,r])),matchesById=new Map(matches.map(r=>[r.id,r]));
   const normalize=(row,peer)=>{
     if(peer?.mode!==row.mode)peer=null;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes, webcrypto } from 'node:crypto';
+import { createHash, createHmac, randomBytes, webcrypto } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { copyFile, mkdtemp, readFile, readdir, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
@@ -15,9 +15,10 @@ import { startManagedSync } from '../tools/sync-admin/server.mjs';
 import { createSetupCode } from '../tools/sync-admin/initial-setup.mjs';
 import { resetAdminPassword } from '../tools/sync-admin/admin-password.mjs';
 import { hash as hashToken, openState } from '../tools/sync-admin/state.mjs';
-import { openPublicVaults } from '../tools/sync-admin/public-vault.mjs';
+import { openPublicVaults, STALE_VAULT_MS } from '../tools/sync-admin/public-vault.mjs';
 import { openSyncChanges } from '../tools/sync-admin/sync-changes.mjs';
 import { createPublicTransport, createVaultCipher, randomPass } from '../src/core/public-sync.js';
+import { canUseSyncTest } from '../src/core/sync-test-access.js';
 import { publicSharePath, publicViewPath, publicViewLink, readPublicView } from '../src/shared/public-sync-view.js';
 import { openPrivateCredential } from '../src/core/private-sync-code.js';
 import { privateHttpRequest, privateSyncOrigin } from '../src/shared/private-sync-http.js';
@@ -33,6 +34,79 @@ const post = (base, path, body, extra = {}) => fetch(base + path, {
   method: 'POST', headers: { 'Content-Type': 'application/json', Origin: site, ...extra }, body: JSON.stringify(body),
 });
 const auth = device => ({ Authorization: 'Bearer ' + device });
+
+test('embedded mode keeps management on loopback and has no public registration', async t => {
+  const { server } = await fixture(t, { legacyInvitations: false, embedded: { secret: token(), version: '0.1.14' } });
+  // A fixture-specific credential allows the management API to be tested independently of Electron.
+  assert.equal((await fetch(server.adminUrl + '/embedded/status')).status, 404);
+  assert.equal((await fetch(server.adminUrl + '/admin/')).status, 404);
+  assert.equal((await post(server.syncUrl, '/v2/vault/register', {})).status, 404);
+  assert.equal((await fetch(server.syncUrl + '/embedded/status')).status, 404);
+});
+
+test('embedded private enrollment and LAN pairing reuse the same account and quota', async t => {
+  const secret = token();
+  const { server } = await fixture(t, { legacyInvitations: false, embedded: { secret, version: '0.1.14' } });
+  const control = (action, body) => {
+    const challenge = Date.now() + ':' + randomBytes(16).toString('hex');
+    const headers = { 'X-SGS-Sync-Challenge': challenge,
+      'X-SGS-Sync-Auth': createHmac('sha256', secret).update('request:' + action + ':' + challenge).digest('hex') };
+    return fetch(server.adminUrl + '/embedded/' + action, body === undefined ? { headers } : {
+      headers: { ...headers, 'Content-Type': 'application/json' }, method: 'POST', body: JSON.stringify(body),
+    });
+  };
+  const enrollment = async id => {
+    const request = await createPairingRequest(webcrypto);
+    return { userCode: String(id), request: request.code, requestId: request.id, device: token(), recovery: token(), installation: token() };
+  };
+  const entries = await Promise.all([41, 42, 43, 44, 45].map(enrollment));
+  const primary = await (await control('enroll', entries[0])).json();
+  assert.match(primary.account, /^[a-f0-9]{64}$/);
+  assert.equal(primary.origin, server.syncUrl);
+  assert.equal((await (await control('enroll', entries[0])).json()).account, primary.account);
+  for (const response of await Promise.all(entries.slice(1).map(body => control('enroll', body)))) assert.equal(response.status, 200);
+  const overflow = await control('enroll', await enrollment(46));
+  assert.deepEqual([overflow.status, (await overflow.json()).error], [409, 'account_limit']);
+  const duplicate = await control('enroll', await enrollment(41));
+  assert.equal((await duplicate.json()).account, primary.account);
+  const status = await (await control('status')).json();
+  assert.equal(status.count, 5);
+  assert.equal(status.updates.enabled, false);
+  assert.equal((await control('public/enable', { confirm: '转为公共' })).status, 404);
+  assert.equal((await control('https', { enabled: true, domain: 'sync.example.com', port: 17440, cert: 'bad', key: 'bad' })).status, 400);
+  const origin = status.endpoints[0]?.url || server.syncUrl;
+  const deviceKeys = await createPairingRequest(webcrypto);
+  const { pin } = await (await post(origin, '/v1/private/request', { request: deviceKeys.code })).json();
+  const { code } = await (await control('pair', { pin })).json();
+  const invite = await openPairing(code, PAIR_INVITE, async () => deviceKeys.keys);
+  assert.equal(invite.domain, new URL(origin).hostname);
+  const paired = await post(origin, '/v1/bind', { requestId: deviceKeys.id, gameKey: gameKey(41), userCode: '41',
+    invite: invite.token, device: token(), recovery: token(), installation: token() });
+  assert.equal(paired.status, 200);
+  assert.equal((await paired.json()).account, primary.account);
+  const child = status.accounts.find(item => item.userCode === '0000000042');
+  assert.equal((await control('remove', { id: child.id })).status, 200);
+  const removed = await control('enroll', await enrollment(42));
+  assert.deepEqual([removed.status, (await removed.json()).error], [403, 'account_revoked']);
+  assert.equal((await control('enroll', await enrollment(46))).status, 200);
+});
+
+test('grey test uses official lowercase officer fields and known ranks before the table loads', () => {
+  const self = { ClientId: 41, OfficerLevel: 0, BaseInfoInit: false };
+  const officer = [
+    { id: 30, officerid: 7, bigName: '国护军' }, { id: 31, officerid: 8, bigName: '国都护' },
+    { id: 38, officerid: 10, bigName: '大将军' }, { id: 255, officerid: 255, bigName: '大司马' },
+  ];
+  for (const config of [undefined, { root: { officer } }]) {
+    const game = { getSelf: () => self, getConfigData: () => config };
+    for (const [level, eligible] of [[0, false], [30, false], [31, true], [38, true], [39, false], [255, true]]) {
+      self.OfficerLevel = level;
+      assert.equal(canUseSyncTest(game, '41'), eligible);
+    }
+    assert.equal(canUseSyncTest(game, '42'), false);
+    assert.equal(canUseSyncTest(game, ''), false);
+  }
+});
 const listen = (port = 0) => new Promise(resolve => {
   const server = createServer((_, response) => response.end());
   server.listen(port, '127.0.0.1', () => resolve(server));
@@ -507,15 +581,19 @@ test('public vault keeps record IDs open, authenticates ciphertext, merges concu
     assert.match(entry.password, /[A-Z]/);
     const post = async (_, path, body) => {
       if (path.endsWith('/register')) return vaults.register(body);
+      if (path.endsWith('/join')) return vaults.join(body, '192.0.2.1');
       if (path.endsWith('/changes')) return vaults.changes(body);
       if (path.endsWith('/backup')) return state.transaction(() => vaults.snapshot(body.vault));
       return vaults.exchange(body);
     };
     const first = createPublicTransport(webcrypto, post), second = createPublicTransport(webcrypto, post);
-    await first.register(entry);
+    const profile = { userCode: '41', name: '测试账号' };
+    await first.register(entry, profile);
+    const joined = { ...entry, credential: token() };
+    await second.join(joined, profile);
     const match = (id, general) => ({ gameId: id, mode: 26, endedAt: time, result: 0, duration: 8, general });
     await Promise.all([first.exchange(entry, entry.origin, '/appearances/sync', { matches: [match('12345', [321])] }),
-      second.exchange(entry, entry.origin, '/appearances/sync', { matches: [match('12346', [121])] })]);
+      second.exchange(joined, joined.origin, '/appearances/sync', { matches: [match('12346', [121])] })]);
     const reply = await first.exchange(entry, entry.origin, '/appearances/sync', { matches: [] });
     assert.deepEqual(reply.matches.map(row => row.gameId).sort(), ['12345', '12346']);
     const raw = vaults.exchange({ ...entry, revision: -1, records: [] });
@@ -524,7 +602,7 @@ test('public vault keeps record IDs open, authenticates ciphertext, merges concu
     assert.throws(() => vaults.exchange({ ...entry, credential: token(), revision: -1, records: [] }), /binding_required/);
     await assert.rejects(cipher.open([raw.records[0][0], '5555', raw.records[0][2]]));
     const { cursor } = await first.exchange(entry, entry.origin, BACKUP_READ_PATH, {});
-    await second.exchange(entry, entry.origin, '/appearances/sync', { matches: [match('12347', [11])], uploadOnly: true });
+    await second.exchange(joined, joined.origin, '/appearances/sync', { matches: [match('12347', [11])], uploadOnly: true });
     const encryptedDelta = vaults.changes({ ...entry, after: cursor });
     assert.equal(encryptedDelta.records.length, 1);
     assert.equal(encryptedDelta.records[0][1], '12347');
@@ -550,7 +628,9 @@ test('public vault keeps record IDs open, authenticates ciphertext, merges concu
 test('public account limits survive restart and apply only to new bindings', async t => {
   const env = await fixture(t);
   const filename = join(env.dir, 'sync.sqlite3');
-  const registrations = Array.from({ length: 11 }, () => ({ vault: token(), credential: token(), verifier: token() }));
+  const registrations = Array.from({ length: 11 }, (_, index) => ({
+    vault: token(), credential: token(), verifier: token(), profile: { userCode: String(index + 1), name: '' },
+  }));
   let state = openState(filename, 0, Date.now);
   try {
     const vaults = openPublicVaults(state, Date.now);
@@ -576,35 +656,172 @@ test('public account limits survive restart and apply only to new bindings', asy
   } finally { state.close(); }
 });
 
-test('authenticated public profile backfills group legacy vaults and reject a new vault for the same user code', async t => {
-  const env = await fixture(t);
-  const state = openState(join(env.dir, 'sync.sqlite3'), 0, Date.now);
-  const legacy = () => ({ vault: token(), credential: token(), verifier: token() });
-  const first = legacy(), second = legacy();
+test('public profile backfill rejects collisions and authenticated sync backfills missing seeds', () => {
+  let time = 1000;
+  const state = openState(':memory:', 0, () => time);
+  const registration = () => ({ vault: token(), credential: token(), verifier: token(), seed: token() });
+  const first = registration(), second = registration(), third = registration();
   const profile = { userCode: '41', name: '演练账号甲' };
   const identify = (entry, profile) => ({ ...entry, revision: -1, records: [], keys: [], profile });
   try {
-    // Recreate the public table as it existed before account profiles were stored.
-    state.db.exec('DROP INDEX vaults_active_user; ALTER TABLE vaults DROP COLUMN user_code; ALTER TABLE vaults DROP COLUMN user_name;');
+    state.db.exec(`CREATE TABLE vaults (
+      id TEXT PRIMARY KEY, credential TEXT NOT NULL, verifier TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+      bytes INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0
+    )`);
     const insert = state.db.prepare('INSERT INTO vaults (id, credential, verifier) VALUES (?, ?, ?)');
     for (const { vault, credential, verifier } of [first, second]) insert.run(vault, hashToken(credential), hashToken(verifier));
-    const vaults = openPublicVaults(state, Date.now);
-    assert.equal(vaults.accountStatus().active, 2);
+    const vaults = openPublicVaults(state, () => time);
+    assert.equal(vaults.authenticate(first).last_sync_at, time);
     assert.throws(() => vaults.exchange(identify({ ...first, credential: token() }, profile)), /binding_required/);
-    assert.equal(vaults.exchange(identify(first, profile)).profileRegistered, true);
-    assert.equal(vaults.exchange(identify(second, { ...profile, userCode: '0000000041' })).profileRegistered, true);
-    assert.equal(vaults.accountStatus().active, 1);
-    assert.deepEqual(vaults.list().map(({ userCode, name }) => [userCode, name]),
-      [['0000000041', '演练账号甲'], ['0000000041', '演练账号甲']]);
+    assert.equal(vaults.exchange(identify({ ...first, seed: undefined }, profile)).profileRegistered, true);
+    assert.throws(() => vaults.register({ ...third, profile }), {
+      status: 409, message: 'public_passcode_required',
+      details: { vault: first.vault, seed: null, stale: false, lastSyncAt: time },
+    });
+    time++;
+    vaults.exchange(identify(first));
+    assert.throws(() => vaults.exchange(identify(second, { ...profile, userCode: '0000000041' })), {
+      status: 409, message: 'public_passcode_required',
+      details: { vault: first.vault, seed: first.seed, stale: false, lastSyncAt: time },
+    });
+    assert.throws(() => vaults.register({ ...second, profile }), /public_passcode_required/);
+    assert.equal(vaults.authenticate(second).user_code, null);
+    assert.throws(() => vaults.register(third), /invalid_public_profile/);
     assert.throws(() => vaults.exchange(identify(first, { ...profile, userCode: '42' })), /account_mismatch/);
-    assert.throws(() => vaults.register({ ...legacy(), profile }), { status: 409, message: 'public_recovery_required' });
-    assert.doesNotThrow(() => vaults.register({ ...first, profile }));
-    vaults.revoke(first.vault);
+    vaults.register({ ...first, profile, seed: token() });
+    assert.equal(vaults.authenticate(first).seed, first.seed);
+  } finally { state.close(); }
+});
+
+test('public join persists rolling IP lockout, and stale replacement checks and clears every legacy vault', () => {
+  let time = 0;
+  const now = () => time, state = openState(':memory:', 0, now);
+  const profile = { userCode: '41', name: '' };
+  const registration = () => ({ vault: token(), credential: token(), verifier: token(), seed: token(), profile });
+  const main = registration(), legacy = registration(), replacement = { ...registration(), replaceStale: true };
+  const ip = '192.0.2.30';
+  const joined = { vault: main.vault, verifier: main.verifier, credential: token(), profile };
+  try {
+    const changes = openSyncChanges(state);
+    let vaults = openPublicVaults(state, now, changes);
+    vaults.setAccountLimit(1);
+    vaults.setInvitationsEnabled(true);
+    vaults.register(main, vaults.issueInvitation().invitation);
+    const addLegacy = state.db.prepare('INSERT INTO vaults (id, credential, verifier, seed, user_code, last_sync_at) VALUES (?, ?, ?, ?, ?, ?)');
+    addLegacy.run(legacy.vault, hashToken(legacy.credential), hashToken(legacy.verifier), legacy.seed, '0000000041', time);
+    const ciphertext = 'A'.repeat(38);
+    const write = (entry, id) => vaults.exchange({ ...entry, profile: undefined, revision: 0, records: [['match', id, ciphertext]] });
+    write(main, '12');
+    write(legacy, '13');
+    assert.throws(() => vaults.register(replacement), { status: 409, message: 'public_vault_not_stale',
+      details: { vault: main.vault, seed: main.seed, stale: false, lastSyncAt: time } });
+    const wrong = { ...joined, verifier: token() };
+    assert.throws(() => vaults.join({ ...joined, profile: { ...profile, userCode: '42' } }, ip), /invalid_passcode/);
+    time = 20 * 60000;
+    for (let i = 0; i < 18; i++) assert.throws(() => vaults.join(wrong, ip), /invalid_passcode/);
+    time += 15 * 60000;
+    assert.throws(() => vaults.join(wrong, ip), /invalid_passcode/);
+    assert.throws(() => vaults.join(wrong, ip), { status: 429, message: 'join_locked' });
+    vaults = openPublicVaults(state, now, changes);
+    assert.throws(() => vaults.join(joined, ip), /join_locked/);
+    assert.throws(() => vaults.join(legacy, '192.0.2.31'), /invalid_passcode/);
+    time += 30 * 60000;
+    vaults.join(joined, ip);
+    vaults.join(joined, ip);
+    assert.equal(vaults.authenticate(joined).last_sync_at, time);
+    assert.ok(vaults.authenticate(main));
+    time += STALE_VAULT_MS;
+    vaults.noteBackup({ ...legacy, seed: legacy.seed });
+    assert.throws(() => vaults.register(replacement), { status: 409, message: 'public_vault_not_stale' });
+    time += STALE_VAULT_MS;
+    assert.throws(() => vaults.register({ ...replacement, replaceStale: false }), {
+      status: 409, message: 'public_passcode_required',
+      details: { vault: main.vault, seed: main.seed, stale: true, lastSyncAt: time - 2 * STALE_VAULT_MS },
+    });
+    vaults.register(replacement);
+    vaults.register(replacement);
+    assert.deepEqual(vaults.accountStatus(), { active: 1, limit: 1 });
+    for (const binding of [main, legacy, joined]) assert.throws(() => vaults.authenticate(binding), /binding_required/);
+    for (const table of ['vault_records', 'vault_credentials', 'sync_change_records', 'sync_change_heads']) {
+      assert.equal(state.db.prepare('SELECT count(*) AS count FROM ' + table).get().count, 0);
+    }
+    assert.equal(vaults.authenticate(replacement).last_sync_at, time);
+  } finally { state.close(); }
+});
+
+test('public invitations persist, are spent only on a successful binding, and share the account quota', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'sgs-public-invites-'));
+  t.after(async () => {
+    for (const file of await readdir(dir)) await unlink(join(dir, file));
+    await rmdir(dir);
+  });
+  const filename = join(dir, 'sync.sqlite3');
+  const registration = userCode => ({ vault: token(), credential: token(), verifier: token(), profile: { userCode, name: '' } });
+  const first = registration('41'), newAccount = registration('42');
+  const legacyToken = token();
+  let firstInvite, spareInvite;
+  let state = openState(filename, 0, Date.now);
+  try {
+    state.db.exec('CREATE TABLE public_invitations (digest TEXT PRIMARY KEY)');
+    state.db.prepare('INSERT INTO public_invitations VALUES (?)').run(hashToken(legacyToken));
+    const vaults = openPublicVaults(state, Date.now);
+    assert.equal(vaults.invitationsEnabled(), false);
+    assert.throws(vaults.issueInvitation, /public_invite_disabled/);
+    const [legacy] = vaults.listInvitations({ digest: hashToken(legacyToken) }).items;
+    assert.equal(legacy.unused, 1);
+    assert.equal(legacy.issuedAt, null);
+    assert.throws(() => vaults.showInvitation(legacy.id), /public_invite_legacy/);
+    vaults.setInvitationsEnabled(true);
+    vaults.setAccountLimit(1);
+    firstInvite = vaults.issueInvitation();
+    assert.throws(() => vaults.register(first), /public_invite_required/);
+    assert.throws(() => vaults.register({ ...first, profile: undefined }, firstInvite.invitation), /invalid_public_profile/);
+    assert.throws(() => vaults.register(first, token()), /public_invite_unavailable/);
+    assert.equal(vaults.showInvitation(firstInvite.id), firstInvite.invitation);
+    first.profile.name = '测试账号';
+    vaults.register(first, firstInvite.invitation);
+    vaults.register(first, firstInvite.invitation);
+    assert.throws(() => vaults.register({ ...first, credential: token() }, firstInvite.invitation), /binding_required/);
+    const [used] = vaults.listInvitations({ filter: 'used' }).items;
+    assert.deepEqual([used.id, used.userCode, used.name, used.unused, used.canShow],
+      [firstInvite.id, '0000000041', '测试账号', 0, 0]);
+    assert.ok(used.usedAt >= used.issuedAt);
+    for (const action of [vaults.deleteInvitation, vaults.showInvitation]) {
+      assert.throws(() => action(firstInvite.id), /public_invite_already_used/);
+    }
+    const extraDevice = registration('0000000041');
+    assert.throws(() => vaults.register(extraDevice), /public_passcode_required/);
+    assert.throws(() => vaults.authenticate({ vault: first.vault, credential: extraDevice.credential }), /binding_required/);
+    assert.deepEqual(vaults.accountStatus(), { active: 1, limit: 1 });
+    const atCapacity = Array.from({ length: 20 }, vaults.issueInvitation);
+    assert.equal(new Set(atCapacity.map(row => row.invitation)).size, 20);
+    spareInvite = atCapacity[0];
+    assert.throws(() => vaults.register(newAccount, spareInvite.invitation), /account_limit/);
+    const firstPage = vaults.listInvitations({ filter: 'unused' });
+    assert.equal(firstPage.items.length, 20);
+    assert.deepEqual(vaults.listInvitations({ filter: 'unused', before: firstPage.next }).items.map(row => row.id), [legacy.id]);
+    assert.equal(vaults.listInvitations({ digest: hashToken(spareInvite.invitation) }).items[0].unused, 1);
     assert.equal(vaults.accountStatus().active, 1);
-    assert.equal(vaults.list().find(row => row.id === first.vault).userCode, undefined);
-    vaults.revoke(second.vault);
-    assert.equal(vaults.accountStatus().active, 0);
-    assert.doesNotThrow(() => vaults.register({ ...legacy(), profile }));
+  } finally { state.close(); }
+
+  state = openState(filename, 0, Date.now);
+  try {
+    const vaults = openPublicVaults(state, Date.now);
+    assert.equal(vaults.invitationsEnabled(), true);
+    assert.equal(vaults.showInvitation(spareInvite.id), spareInvite.invitation);
+    vaults.revoke(first.vault);
+    assert.equal(vaults.listInvitations({ filter: 'used' }).items[0].userCode, '0000000041');
+    assert.throws(() => vaults.register(newAccount, firstInvite.invitation), /public_invite_unavailable/);
+    vaults.setInvitationsEnabled(false);
+    assert.throws(() => vaults.register(newAccount, spareInvite.invitation), /public_invite_disabled/);
+    vaults.deleteInvitation(spareInvite.id);
+    assert.equal(vaults.listInvitations({ digest: hashToken(spareInvite.invitation) }).items.length, 0);
+    vaults.setInvitationsEnabled(true);
+    assert.throws(() => vaults.register(newAccount, spareInvite.invitation), /public_invite_unavailable/);
+    vaults.register(newAccount, legacyToken);
+    const [legacyUsed] = vaults.listInvitations({ digest: hashToken(legacyToken) }).items;
+    assert.deepEqual([legacyUsed.unused, legacyUsed.userCode, legacyUsed.issuedAt], [0, '0000000042', null]);
+    assert.deepEqual(vaults.accountStatus(), { active: 1, limit: 1 });
   } finally { state.close(); }
 });
 
@@ -1019,6 +1236,7 @@ test('HTTPS admin requires a password and limits sessions to the authenticated o
   assert.equal(previousHttp.status, 308);
   assert.equal(previousHttp.headers.get('location'), origin + '/updates/lite/toolbox.user.js');
   assert.equal((await post(env.server.syncUrl, '/v2/vault/register', {})).status, 426);
+  assert.equal((await post(env.server.syncUrl, '/v2/vault/join', {})).status, 426);
   const publicPage = await secure(publicSharePath);
   assert.equal(publicPage.status, 200);
   assert.match(publicPage.headers['content-security-policy'], /connect-src 'self'/);
@@ -1031,10 +1249,23 @@ test('HTTPS admin requires a password and limits sessions to the authenticated o
   assert.throws(() => readPublicView(link.replace(origin, 'https://wrong.example.test')), /凭据格式无效/);
   const passwordForView = randomPass(webcrypto);
   const sharedCipher = await createVaultCipher(webcrypto, { ...share, password: passwordForView });
-  const writer = { vault: share.vault, verifier: sharedCipher.verifier, credential: token(),
+  const writer = { vault: share.vault, seed: share.seed, verifier: sharedCipher.verifier, credential: token(),
     profile: { userCode: '41', name: '仅管理员可见' } };
   assert.equal((await secure('/v2/vault/register', writer)).status, 403);
   assert.equal((await secure('/v2/vault/register', writer, { Origin: site })).status, 200);
+  const { status: conflictStatus, text: conflictBody } = await secure('/v2/vault/register', { ...writer, vault: token() }, { Origin: site });
+  assert.equal(conflictStatus, 409);
+  const conflict = JSON.parse(conflictBody);
+  const { lastSyncAt } = conflict.details;
+  assert.ok(Number.isSafeInteger(lastSyncAt));
+  assert.deepEqual(conflict, { error: 'public_passcode_required', details: {
+    vault: writer.vault, seed: writer.seed, stale: false, lastSyncAt,
+  } });
+  const joined = { vault: writer.vault, verifier: writer.verifier, credential: token(), profile: writer.profile };
+  assert.equal((await secure('/v2/vault/join', { ...joined, verifier: token() }, { Origin: site })).status, 403);
+  const connected = await secure('/v2/vault/join', joined, { Origin: site });
+  assert.equal(connected.status, 200);
+  assert.ok(JSON.parse(connected.text).signer);
   const data = await sharedCipher.seal(['event', 'shared-event', { at: 1, items: [{ name: '演练道具', delta: 1 }] }]);
   const preferences = await sharedCipher.seal(['preferences', 'toolbox', { compactOpacity: 80 }]);
   assert.equal((await secure('/v2/vault/exchange', { ...writer, profile: undefined, revision: 0, records: [data, preferences] },
@@ -1076,7 +1307,7 @@ test('HTTPS admin requires a password and limits sessions to the authenticated o
   assert.equal((await secure('/admin/status', null, { Cookie, 'Sec-Fetch-Site': 'cross-site' })).status, 403);
   assert.equal((await secure('/admin/public/limit', { limit: 3 }, { Cookie, Origin: site })).status, 403);
   assert.equal((await secure('/admin/public/limit', { limit: 10 }, { Cookie })).status, 200);
-  const vault = { vault: token(), credential: token(), verifier: token() };
+  const vault = { vault: token(), credential: token(), verifier: token(), profile: { userCode: '42', name: '' } };
   const client = { Origin: site };
   assert.equal((await secure(STARGAZING_SYNC_PATH, {}, client)).status, 401);
   assert.equal((await secure('/v2/vault/register', vault, client)).status, 200);

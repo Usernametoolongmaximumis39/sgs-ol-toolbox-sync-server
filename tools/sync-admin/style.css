@@ -55,6 +55,24 @@ button.primary { background: #4a3c25; color: #f9e4b5; border-color: #806645; }
 .mode-card p, #pairing-hint { margin-bottom: 8px; }
 .short-code { max-width: 9ch; font-size: 18px; letter-spacing: .14em; font-family: ui-monospace, monospace; }
 .copy-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 7px; margin-bottom: 8px; max-width: 34rem; }
+#public-mode .toggle-row { flex-wrap: nowrap; }
+#public-mode .toggle-row > span { min-width: 0; overflow-wrap: anywhere; }
+#public-invite-settings { display: grid; gap: 8px; margin-block: 4px 12px; }
+#public-invite-settings > p { margin: 0; }
+#public-invite-issued input { min-width: 0; }
+.invite-manager-body { display: grid; gap: 8px; min-width: 0; max-width: 40rem; }
+#public-invite-search { grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 7px; }
+#public-invite-filters { display: flex; flex-wrap: wrap; gap: 4px; }
+#public-invite-filters button { flex: 0 1 auto; }
+#public-invite-filters [aria-pressed=true] { color: var(--accent); border-color: #806645; background: #30291f; }
+#public-invite-list .entry-row { display: flex; }
+#public-invite-list .entry-row > div:first-child { flex: 1 1 12rem; min-width: 0; }
+#public-invite-list p, #public-invite-message { margin: 0; }
+.invite-identity { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; color: var(--text); }
+.invite-identity span { color: var(--muted); font-size: 12px; }
+#public-invite-list .invite-account { color: var(--text); }
+#public-invite-message[data-error=true] { color: #f1a899; }
+.public-binding-address { margin-top: 8px; }
 .message { margin: 0 0 14px; padding: 9px 12px; border-left: 2px solid #977a53; background: #28251f; color: #f1d9aa; }
 .message[data-error=true] { border-color: #cb746b; color: #ffc0b8; }
 .migration p { margin-bottom: 8px; }

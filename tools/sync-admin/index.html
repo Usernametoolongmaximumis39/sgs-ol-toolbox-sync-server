@@ -40,7 +40,38 @@
         <p id="setup-hint" hidden></p>
         <a id="setup-https" hidden>打开 HTTPS 管理面板</a>
         <div id="public-mode" hidden>
-          <div class="copy-row"><label>工具箱绑定地址<input id="public-url" readonly></label><button id="copy-public-url" type="button">复制地址</button></div>
+          <div class="toggle-row"><span id="public-invitations-label">使用一次性邀请码</span><button id="public-invitations" type="button"
+            role="switch" aria-checked="false" aria-labelledby="public-invitations-label"></button></div>
+          <div id="public-invite-settings" hidden>
+            <p class="muted" id="public-invite-status"></p>
+            <button id="generate-public-invite" class="primary" type="button">生成一次性邀请码</button>
+          </div>
+          <div id="public-invite-issued" class="copy-row" hidden>
+            <label><span id="public-invite-label">一次性邀请码</span><input id="public-invite-code" readonly></label>
+            <button id="copy-public-invite" type="button">复制邀请码</button>
+          </div>
+          <details id="public-invite-manager">
+            <summary>管理邀请码</summary>
+            <div class="invite-manager-body">
+              <form id="public-invite-search">
+                <label>按完整邀请码查询<input id="public-invite-query" type="search" autocomplete="off" spellcheck="false" maxlength="1600"></label>
+                <button type="submit">查询</button>
+              </form>
+              <div id="public-invite-filters" role="group" aria-label="邀请码状态">
+                <button type="button" data-filter="all" aria-pressed="true">全部</button>
+                <button type="button" data-filter="unused" aria-pressed="false">未使用</button>
+                <button type="button" data-filter="used" aria-pressed="false">已使用</button>
+              </div>
+              <p id="public-invite-message" role="status" hidden></p>
+              <div class="entries" id="public-invite-list"></div>
+              <div class="entry-actions" id="public-invite-pages" hidden>
+                <button type="button" id="public-invite-earlier">上一页</button>
+                <button type="button" id="public-invite-later">下一页</button>
+              </div>
+            </div>
+          </details>
+          <div class="copy-row public-binding-address"><label><span id="public-url-label">工具箱绑定地址</span><input id="public-url" readonly></label>
+            <button id="copy-public-url" type="button">复制地址</button></div>
           <div class="toggle-row"><span id="public-preview-label">允许凭分享凭据和六位码查看流水与战绩</span><button id="public-preview" type="button"
             role="switch" aria-checked="false" aria-labelledby="public-preview-label"></button></div>
           <p class="muted">浏览器和工具箱共用此开关。输入六位查看码后在本机解密，同一 IP 输错 50 次锁定 30 分钟。</p>

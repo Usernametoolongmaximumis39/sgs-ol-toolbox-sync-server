@@ -47,7 +47,7 @@ function validateUserscript(meta, script, version) {
   new Script(script.toString('utf8'));
 }
 
-export async function openUpdateMirror({ dataDir, enabled, auto, fetchImpl = globalThis.fetch, token, now = Date.now }) {
+export async function openUpdateMirror({ dataDir, enabled, auto, pollInterval = 60000, fetchImpl = globalThis.fetch, token, now = Date.now }) {
   const dir = join(dataDir, 'updates'), objects = join(dir, 'objects'), index = join(dir, 'current.json');
   const shutdown = new AbortController();
   let current, inFlight, timer, etag, lastCheck, error = '';
@@ -169,8 +169,8 @@ export async function openUpdateMirror({ dataDir, enabled, auto, fetchImpl = glo
     return inFlight ??= poll().then(() => { error = ''; }, cause => { error = cause.message; }).finally(() => { inFlight = undefined; });
   };
   if (auto) {
-    timer = setInterval(() => void check(), 60000);
-    void check();
+    timer = setInterval(() => void check(), pollInterval);
+    if (!current || now() - current.updatedAt >= pollInterval) void check();
   }
   return {
     check,
